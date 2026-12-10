@@ -385,7 +385,10 @@ impl fmt::Debug for Config {
         s.field("input_keepalive_interval", &self.input_keepalive_interval);
         s.field("fake_events_interval", &self.fake_events_interval);
         s.field("tcp_connect_attempt_timeout", &self.tcp_connect_attempt_timeout);
-        s.field("tcp_stream_hook", &self.tcp_stream_hook.as_ref().map(|_| "<configured>"));
+        s.field(
+            "tcp_stream_hook",
+            &self.tcp_stream_hook.as_ref().map(|_| "<configured>"),
+        );
         s.field("channels", &self.channels);
         s.field("administrative_session", &self.administrative_session);
         s.field("load_balance_info", &self.load_balance_info);

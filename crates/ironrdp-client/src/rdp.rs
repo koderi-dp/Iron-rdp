@@ -7431,7 +7431,9 @@ mod tests {
                 .build()
                 .expect("valid configuration");
             tcp_connect_destination(&config).await.expect("connect with a hook");
-            tcp_connect_destination(&config).await.expect("connect again with the hook");
+            tcp_connect_destination(&config)
+                .await
+                .expect("connect again with the hook");
             assert_eq!(*seen.lock().expect("hook record"), [address, address]);
 
             let config = builder()
