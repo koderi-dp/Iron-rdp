@@ -22,6 +22,7 @@ ironrdp-cliprdr = { path = "../ironrdp-cliprdr", version = "0.9" }
 ironrdp-cliprdr-format = { path = "../ironrdp-cliprdr-format", version = "0.3" }
 ironrdp-input = { path = "../ironrdp-input", version = "0.9" }
 ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.11" }
+ironrdp-session = { path = "../ironrdp-session", version = "0.13" }
 ironrdp-egfx = { path = "../ironrdp-egfx", version = "0.5" }
 ironrdp-propertyset = { path = "../ironrdp-propertyset", version = "0.1" } # public
 ironrdp-rpc = { path = "../ironrdp-rpc", version = "0.2" } # public
@@ -42,7 +43,6 @@ now-proto-pdu = "0.5"
 [dev-dependencies]
 ironrdp-connector = { path = "../ironrdp-connector" }
 ironrdp-graphics = { path = "../ironrdp-graphics" }
-ironrdp-session = { path = "../ironrdp-session" }
 tokio = { version = "1", features = ["test-util"] }
 
 [target.'cfg(unix)'.dependencies]

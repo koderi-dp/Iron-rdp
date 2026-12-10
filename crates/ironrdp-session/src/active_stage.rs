@@ -19,6 +19,7 @@ use ironrdp_pdu::rdp::client_info::CompressionType;
 use ironrdp_pdu::rdp::headers::ShareDataPdu;
 use ironrdp_pdu::rdp::multitransport::{MultitransportRequestPdu, MultitransportResponsePdu};
 use ironrdp_pdu::rdp::refresh_rectangle::RefreshRectanglePdu;
+use ironrdp_pdu::rdp::server_error_info::ErrorInfo;
 use ironrdp_pdu::rdp::server_notifications::{KeyboardIndicators, PlaySoundPdu, SetKeyboardImeStatusPdu, StatusCode};
 use ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu;
 use ironrdp_pdu::rdp::session_info::{LogonErrorsInfo, ServerAutoReconnect};
@@ -1151,7 +1152,7 @@ impl TryFrom<x224::ProcessorOutput> for ActiveStageOutput {
                         mcs::DisconnectReason::UserRequested => GracefulDisconnectReason::UserInitiated,
                         other => GracefulDisconnectReason::Other(other.description().to_owned()),
                     },
-                    x224::DisconnectDescription::ErrorInfo(info) => GracefulDisconnectReason::Other(info.description()),
+                    x224::DisconnectDescription::ErrorInfo(info) => GracefulDisconnectReason::ErrorInfo(info),
                 };
 
                 Ok(Self::Terminate(desc))
@@ -1185,6 +1186,10 @@ impl TryFrom<x224::ProcessorOutput> for ActiveStageOutput {
 pub enum GracefulDisconnectReason {
     UserInitiated,
     ServerInitiated,
+    /// The server ended the session with a Set Error Info PDU ([\[MS-RDPBCGR\] 2.2.5.1.1]); carries its code.
+    ///
+    /// [\[MS-RDPBCGR\] 2.2.5.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a21a1bd9-2303-49c1-90ec-3932435c248c
+    ErrorInfo(ErrorInfo),
     Other(String),
 }
 
@@ -1193,6 +1198,7 @@ impl GracefulDisconnectReason {
         match self {
             GracefulDisconnectReason::UserInitiated => "user initiated disconnect".to_owned(),
             GracefulDisconnectReason::ServerInitiated => "server initiated disconnect".to_owned(),
+            GracefulDisconnectReason::ErrorInfo(info) => info.description(),
             GracefulDisconnectReason::Other(description) => description.clone(),
         }
     }
@@ -1419,6 +1425,28 @@ mod tests {
     use ironrdp_pdu::input::mouse::PointerFlags;
     use ironrdp_pdu::pointer::{ColorPointerAttribute, Point16, PointerAttribute};
     use ironrdp_rdpei::pdu::{PenEventPdu, RdpInputProtocolVersion, RdpeiPdu, ScReadyPdu, TouchEventPdu};
+
+    // oracle: spec MS-RDPBCGR §2.2.5.1.1 (the Set Error Info PDU carries the code that ends the session)
+    #[test]
+    fn set_error_info_disconnect_keeps_the_code_and_its_description() {
+        use ironrdp_pdu::rdp::server_error_info::ProtocolIndependentCode;
+
+        let info = ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::LogoffByUser);
+        let output = ActiveStageOutput::try_from(x224::ProcessorOutput::Disconnect(
+            x224::DisconnectDescription::ErrorInfo(info),
+        ))
+        .expect("a disconnect converts");
+
+        let ActiveStageOutput::Terminate(reason) = output else {
+            panic!("expected Terminate, got {output:?}");
+        };
+        assert!(
+            matches!(reason, GracefulDisconnectReason::ErrorInfo(code) if code == info),
+            "expected the Set Error Info code, got {reason:?}"
+        );
+        assert_eq!(reason.description(), info.description());
+        assert_eq!(reason.to_string(), info.description());
+    }
 
     #[test]
     fn full_redraw_prefers_suppress_output_toggle_when_supported() {
