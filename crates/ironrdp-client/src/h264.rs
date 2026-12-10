@@ -9,6 +9,8 @@ use core::time::Duration;
 use std::sync::{Arc, mpsc};
 
 use ironrdp_egfx::decode::{DecodedFrame, DecoderError, DecoderResult, H264Decoder, Yuv420Frame};
+#[cfg(windows)]
+pub use ironrdp_egfx_native::{HardwareDecode, MediaFoundationOptions};
 use tracing::warn;
 
 /// Longest time [`H264Decoder::wait_until_ready`] waits for a decoder started in the background.
@@ -54,15 +56,22 @@ impl H264DecoderFactory {
         })
     }
 
-    /// Decoder transform shipped with Windows, through Media Foundation.
+    /// Decoder transform shipped with Windows, through Media Foundation, decoding on the CPU.
     #[cfg(windows)]
     pub fn media_foundation() -> Self {
+        Self::media_foundation_with(MediaFoundationOptions::default())
+    }
+
+    /// Decoder transform shipped with Windows, through Media Foundation, decoding as `options`
+    /// ask: with [`HardwareDecode::Auto`], on the GPU when it can, else on the CPU.
+    #[cfg(windows)]
+    pub fn media_foundation_with(options: MediaFoundationOptions) -> Self {
         use ironrdp_egfx_native::{MediaFoundationH264Decoder, YuvMatrix};
 
         // MS-RDPEVOR video is converted from RGB with BT.601 (2.2.1.6).
-        Self::new(|| {
+        Self::new(move || {
             create_or_warn("Media Foundation", || {
-                MediaFoundationH264Decoder::new(YuvMatrix::Bt601Limited)
+                MediaFoundationH264Decoder::with_options(YuvMatrix::Bt601Limited, options)
             })
         })
     }
@@ -174,5 +183,20 @@ fn create_or_warn<D: H264Decoder + 'static>(
 impl fmt::Debug for H264DecoderFactory {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("H264DecoderFactory")
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_foundation_with_creates_a_decoder_with_and_without_hardware() {
+        for hardware in [HardwareDecode::Off, HardwareDecode::Auto] {
+            let factory = H264DecoderFactory::media_foundation_with(MediaFoundationOptions { hardware });
+            let mut decoder = factory.create().expect("Media Foundation decoder");
+            assert!(decoder.wait_until_ready());
+            assert!(decoder.supports_yuv420());
+        }
     }
 }

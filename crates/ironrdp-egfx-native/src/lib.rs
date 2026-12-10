@@ -5,4 +5,4 @@
 mod media_foundation;
 
 #[cfg(windows)]
-pub use media_foundation::{MediaFoundationH264Decoder, YuvMatrix};
+pub use media_foundation::{HardwareDecode, MediaFoundationH264Decoder, MediaFoundationOptions, YuvMatrix};
