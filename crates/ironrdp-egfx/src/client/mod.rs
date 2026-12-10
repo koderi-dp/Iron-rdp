@@ -82,8 +82,8 @@ use self::held::{DecoderKey, Held, HeldPicture, HeldQueue};
 use crate::CHANNEL_NAME;
 use crate::avc444::{Avc444Layout, Yuv444Frame};
 use crate::cache::{
-    CACHE_BYTES, CACHE_SLOTS, MAX_CACHE_IMPORT_ENTRIES, MAX_CACHE_IMPORT_ENTRY_BYTES, PersistentCacheStore,
-    SMALL_CACHE_BYTES, SMALL_CACHE_SLOTS,
+    CACHE_BYTES, CACHE_SLOTS, CachedBitmap, MAX_CACHE_IMPORT_ENTRIES, MAX_CACHE_IMPORT_ENTRY_BYTES,
+    PersistentCacheStore, SMALL_CACHE_BYTES, SMALL_CACHE_SLOTS,
 };
 use crate::compositor::{Compositor, OutputUpdate};
 use crate::decode::{
@@ -256,6 +256,126 @@ pub struct BitmapUpdate {
 }
 
 // ============================================================================
+// External Composition
+// ============================================================================
+
+/// Opacity an Alpha codec command (`RDPGFX_CODECID_ALPHA`) sets on a surface region, delivered
+/// to [`GraphicsPipelineHandler::on_alpha_updated`] in external composition
+/// ([`GraphicsPipelineClient::with_external_composition`]).
+///
+/// The command replaces the alpha channel of the region and leaves its color channels as an
+/// earlier command painted them ([MS-RDPEGFX] [3.3.5.1]). The built-in compositor, which the
+/// handler then reproduces, also:
+///
+/// - treats every pixel of a surface as opaque until the first Alpha command reaches that
+///   surface, and from then on keeps the surface's alpha channel;
+/// - once a surface has alpha and is mapped to a RemoteApp window, has the other codecs, fills
+///   and copies onto it write color only, keeping that alpha;
+/// - ignores alpha for surfaces mapped to the graphics output, which is opaque.
+///
+/// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
+/// [3.3.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/3fdfcd8d-ec4f-4b7a-8e0d-0385a840ec81
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct AlphaUpdate {
+    /// Surface this update applies to
+    pub surface_id: u16,
+    /// The command's destination clipped to the surface (exclusive `right`/`bottom`); never empty
+    pub destination_rectangle: ExclusiveRectangle,
+    /// One opacity byte per pixel of `destination_rectangle`, row-major, `width * height` bytes
+    pub data: Vec<u8>,
+    /// Width of `destination_rectangle` in pixels
+    pub width: u16,
+    /// Height of `destination_rectangle` in pixels
+    pub height: u16,
+}
+
+/// One decoded H.264 picture with the metadata of its `RFX_AVC420_METABLOCK`
+/// ([MS-RDPEGFX] 2.2.4.4), as an external compositor receives it.
+///
+/// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct H264View<'a> {
+    /// The region rectangles (`regionRects`) as the server sent them, in surface coordinates
+    /// with exclusive `right`/`bottom`: the parts of the picture that changed. Pixel `(x, y)`
+    /// of the surface comes from pixel `(x, y)` of the picture. Not clipped.
+    pub region_rectangles: &'a [ExclusiveRectangle],
+    /// The quantization parameter and quality of each region rectangle (`quantQualityVals`),
+    /// in the same order.
+    pub quant_quality: &'a [crate::pdu::QuantQuality],
+    /// The picture the decoder returned: [`DecodedPicture::Yuv420`] planes from a CPU decoder,
+    /// [`DecodedPicture::Opaque`] from one keeping it on the GPU, or [`DecodedPicture::Rgba`]
+    /// from a decoder that converts itself. Not converted by the pipeline. To keep it past the
+    /// call, copy it or clone what an opaque handle refers to.
+    pub picture: &'a DecodedPicture,
+}
+
+/// An AVC420 picture for a surface, delivered to [`GraphicsPipelineHandler::on_avc420_picture`]
+/// in external composition.
+///
+/// The built-in compositor, which the handler reproduces, converts the picture to RGB with the
+/// full-range BT.709 transform of [MS-RDPEGFX] 3.3.8.3.1 ([`Yuv420Frame::region_to_rgba`]) and
+/// paints each region rectangle, clipped to the surface and to the picture (an empty one is
+/// skipped), from the same coordinates of the picture. Without region rectangles it paints
+/// `destination_rectangle` from the picture's top-left corner instead.
+///
+/// The pipeline has checked that the picture is at least as large as `destination_rectangle`.
+///
+/// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct Avc420Update<'a> {
+    /// Surface this update applies to
+    pub surface_id: u16,
+    /// The command's destination rectangle, the bounding box of the region rectangles
+    pub destination_rectangle: &'a ExclusiveRectangle,
+    /// The picture and its regions
+    pub view: H264View<'a>,
+}
+
+/// An AVC444 or AVC444v2 update for a surface ([MS-RDPEGFX] 2.2.4.5 and 2.2.4.6), delivered to
+/// [`GraphicsPipelineHandler::on_avc444_picture`] in external composition.
+///
+/// The pipeline keeps no picture between updates in this mode, so the handler keeps the
+/// combined YUV 4:4:4 picture of each surface itself. The built-in compositor, which the
+/// handler reproduces, does this with [`crate::avc444::Yuv444Frame`]:
+///
+/// 1. It keeps one `Yuv444Frame::new(surface.width, surface.height)` per surface, created on
+///    the first update with a main view and dropped when the surface is deleted or created
+///    again, on `ResetGraphics`, and on a protocol reset or channel close.
+/// 2. With a main view, `apply_main_view(view, main.region_rectangles)`.
+/// 3. Then, with an auxiliary view, `apply_auxiliary_view(layout, view,
+///    auxiliary.region_rectangles)`.
+/// 4. Then it converts each rectangle of both lists, main first, clipped to the surface, with
+///    `to_rgba(rect)`, once per distinct rectangle, and paints the result.
+///
+/// Which views are present follows the `LC` field ([`Self::encoding`]): both for
+/// `LUMA_AND_CHROMA` (0), the main view alone for `LUMA` (1), the auxiliary view alone for
+/// `CHROMA` (2). The pipeline has checked that two views have the same size, and rejects
+/// (drops, without calling the handler) a chroma-only update for a surface that had no main view
+/// since it was created or since the last `ResetGraphics`, as the built-in compositor does.
+///
+/// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct Avc444Update<'a> {
+    /// Surface this update applies to
+    pub surface_id: u16,
+    /// The command's destination rectangle
+    pub destination_rectangle: &'a ExclusiveRectangle,
+    /// [`Avc444Layout::V1`] for `RDPGFX_CODECID_AVC444`, [`Avc444Layout::V2`] for
+    /// `RDPGFX_CODECID_AVC444v2`: how the auxiliary view packs the chroma
+    pub layout: Avc444Layout,
+    /// The `LC` field of the update
+    pub encoding: Encoding,
+    /// The main view (luma and subsampled chroma), when present
+    pub main: Option<H264View<'a>>,
+    /// The auxiliary view (the remaining chroma), when present
+    pub auxiliary: Option<H264View<'a>>,
+}
+
+// ============================================================================
 // Handler Trait
 // ============================================================================
 
@@ -337,7 +457,13 @@ pub trait GraphicsPipelineHandler: Send {
     /// Called when a surface is deleted by the server
     fn on_surface_deleted(&mut self, _surface_id: u16) {}
 
-    /// Called when a surface is mapped to an output position
+    /// Called when a known surface is mapped to the graphics output at an origin
+    ///
+    /// Called for `MapSurfaceToOutput` and for `MapSurfaceToScaledOutput`. A scaled mapping
+    /// presents the whole surface scaled to its target size, which only
+    /// [`Self::on_map_surface_to_scaled_output`] carries; that callback follows this one. A
+    /// mapping replaces the surface's earlier output or window mapping. Not called for an
+    /// unknown surface, nor for the RemoteApp window mappings, which have their own callbacks.
     fn on_surface_mapped(&mut self, _surface_id: u16, _origin_x: u32, _origin_y: u32) {}
 
     /// Called when decoded bitmap data is available for a surface
@@ -345,6 +471,11 @@ pub trait GraphicsPipelineHandler: Send {
     /// This is the primary output path. The `update` contains the
     /// surface ID, destination rectangle, and RGBA pixel data.
     fn on_bitmap_updated(&mut self, _update: &BitmapUpdate) {}
+
+    /// Called when a logical frame starts (`StartFrame`, [MS-RDPEGFX 2.2.2.11])
+    ///
+    /// [MS-RDPEGFX 2.2.2.11]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/9849fa1a-f896-4abe-9fd4-b7761f56b42c
+    fn on_start_frame(&mut self, _frame_id: u32, _timestamp: crate::pdu::Timestamp) {}
 
     /// Called when a logical frame is complete
     ///
@@ -354,6 +485,45 @@ pub trait GraphicsPipelineHandler: Send {
 
     /// Called when the EGFX channel is closed
     fn on_close(&mut self) {}
+
+    /// Called after [`Self::on_reset_graphics`] with the whole `ResetGraphics` PDU, which also
+    /// carries the monitor layout of the graphics output
+    ///
+    /// Not called for a rejected reset ([`Self::on_reset_graphics_rejected`]).
+    fn on_reset_graphics_layout(&mut self, _pdu: &crate::pdu::ResetGraphicsPdu) {}
+
+    /// Called, in external composition, with the opacity an Alpha codec command sets
+    ///
+    /// The pipeline calls it instead of [`Self::on_bitmap_updated`] for this codec, and only for
+    /// a surface it accepted (see [`GraphicsPipelineClient::with_external_composition`]).
+    fn on_alpha_updated(&mut self, _update: &AlphaUpdate) {}
+
+    /// Called when a bitmap from the persistent cache is loaded into the cache slot the server
+    /// assigned it in `CacheImportReply` ([MS-RDPEGFX] [3.3.5.17])
+    ///
+    /// The slot then holds this bitmap as if a `SurfaceToCache` had filled it. Called only for
+    /// entries the pipeline accepted. The persistent cache is not used in external composition,
+    /// so this is called only by the built-in compositor, which keeps the pixels too.
+    ///
+    /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
+    /// [3.3.5.17]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/df29d040-f74b-4002-92ed-f0903b8402c3
+    fn on_cache_entry_imported(&mut self, _cache_slot: u16, _bitmap: &CachedBitmap<'_>) {}
+
+    /// Called, in external composition, with each decoded AVC420 picture and its regions
+    ///
+    /// Takes the place of [`Self::on_bitmap_updated`] for this codec. See [`Avc420Update`] for
+    /// what to paint.
+    fn on_avc420_picture(&mut self, _update: &Avc420Update<'_>) {}
+
+    /// Called, in external composition, with the decoded views of each AVC444 or AVC444v2
+    /// update
+    ///
+    /// Takes the place of [`Self::on_bitmap_updated`] for these codecs. The handler keeps the
+    /// combined picture of each surface; [`Avc444Update`] gives the exact combination, which
+    /// [`crate::avc444::Yuv444Frame::apply_main_view`],
+    /// [`crate::avc444::Yuv444Frame::apply_auxiliary_view`] and
+    /// [`crate::avc444::Yuv444Frame::to_rgba`] implement.
+    fn on_avc444_picture(&mut self, _update: &Avc444Update<'_>) {}
 
     // ========================================================================
     // Additional PDU handlers (server→client)
@@ -510,7 +680,17 @@ pub struct GraphicsPipelineClient {
     codec_caps: CodecCapabilities,
 
     surfaces: BTreeMap<u16, Surface>,
+    /// In external composition, a ledger that admits surfaces against the budget without
+    /// allocating their pixels.
     compositor: Compositor,
+    /// Whether the handler composes ([`Self::with_external_composition`]).
+    external: bool,
+    /// In external composition, the surfaces that had an AVC444 main view since they were
+    /// created or since the last `ResetGraphics`, so a chroma-only update can be refused as the
+    /// built-in compositor refuses it. Unused otherwise, where `avc444_frames` tells.
+    avc444_luma: BTreeSet<u16>,
+    /// Capability sets to advertise instead of the handler's ([`Self::with_advertised_capabilities`]).
+    advertised_capabilities: Option<Vec<CapabilitySet>>,
     current_frame_id: Option<u32>,
     total_frames_decoded: u32,
     pending_output_reset: Option<(u16, u16)>,
@@ -565,6 +745,9 @@ impl GraphicsPipelineClient {
             codec_caps: CodecCapabilities::default(),
             surfaces: BTreeMap::new(),
             compositor: Compositor::default(),
+            external: false,
+            avc444_luma: BTreeSet::new(),
+            advertised_capabilities: None,
             current_frame_id: None,
             total_frames_decoded: 0,
             pending_output_reset: None,
@@ -615,6 +798,74 @@ impl GraphicsPipelineClient {
     pub fn with_h264_decoder_factory(mut self, factory: DecoderFactory) -> Self {
         self.h264_decoder_factory = Some(factory);
         self
+    }
+
+    /// Advertise `capabilities` instead of [`GraphicsPipelineHandler::capabilities`].
+    ///
+    /// The sets this client cannot honor are dropped as they are from the handler's.
+    #[must_use]
+    pub fn with_advertised_capabilities(mut self, capabilities: Vec<CapabilitySet>) -> Self {
+        self.advertised_capabilities = Some(capabilities);
+        self
+    }
+
+    /// Let the handler compose the surfaces itself: the pipeline then keeps no pixels.
+    ///
+    /// The protocol works as without it: surfaces are tracked and validated, frames
+    /// acknowledged, capabilities filtered, H.264 decoders managed, and commands held behind an
+    /// asynchronous decode applied in order. But the pipeline allocates no surface or cache
+    /// pixels, [`Self::drain_output`] and [`Self::drain_window_updates`] return nothing, and the
+    /// handler receives each command with what it needs to reproduce the built-in compositor:
+    ///
+    /// - Uncompressed, Planar, ClearCodec, RemoteFX and RemoteFX Progressive: RGBA in
+    ///   [`GraphicsPipelineHandler::on_bitmap_updated`], as without this.
+    /// - Alpha: the opacity values in [`GraphicsPipelineHandler::on_alpha_updated`] instead of
+    ///   composed RGBA, which needs the surface's pixels.
+    /// - AVC420: the decoder's picture, unconverted, with its regions and quantization values,
+    ///   in [`GraphicsPipelineHandler::on_avc420_picture`].
+    /// - AVC444 and AVC444v2: the decoded views, unconverted and not combined, in
+    ///   [`GraphicsPipelineHandler::on_avc444_picture`]; the handler keeps each surface's
+    ///   combined picture.
+    /// - SolidFill, SurfaceToSurface, SurfaceToCache, CacheToSurface, EvictCacheEntry, the
+    ///   mappings, `StartFrame` and `EndFrame`: their callbacks, as without this.
+    ///
+    /// A decoder that [`H264Decoder::supports_opaque_pictures`] decodes with
+    /// [`H264Decoder::decode_picture`], so its pictures can stay on the GPU, and AVC444 is
+    /// advertised for it.
+    ///
+    /// Surfaces are still admitted against the same memory budget as the built-in compositor's
+    /// canvases, though nothing is allocated for them, because the pipeline's own per-surface
+    /// state, the RemoteFX Progressive tiles, is kept only for admitted surfaces. A surface
+    /// refused that way (larger than 16384 pixels on an edge, or past 256 MiB of RGBA in total)
+    /// gets no Progressive and no Alpha updates, as with the built-in compositor.
+    ///
+    /// The persistent bitmap cache ([`Self::with_persistent_cache`]) is not used: saving it would
+    /// need the cached pixels, which only the handler has.
+    #[must_use]
+    pub fn with_external_composition(mut self) -> Self {
+        self.external = true;
+        self.compositor = Compositor::ledger_only();
+        self
+    }
+
+    /// Whether the handler composes ([`Self::with_external_composition`]).
+    #[must_use]
+    pub fn composes_externally(&self) -> bool {
+        self.external
+    }
+
+    /// The compositor, when it holds the pixels: `None` in external composition, where it is
+    /// only a ledger.
+    fn canvases(&mut self) -> Option<&mut Compositor> {
+        (!self.external).then_some(&mut self.compositor)
+    }
+
+    /// Whether AVC444 can be decoded: with a decoder returning YUV planes, or, in external
+    /// composition, opaque pictures the handler combines itself.
+    fn decodes_avc444(&self) -> bool {
+        self.h264_decoder
+            .as_ref()
+            .is_some_and(|decoder| decoder.supports_yuv420() || (self.external && decoder.supports_opaque_pictures()))
     }
 
     // ========================================================================
@@ -686,6 +937,7 @@ impl GraphicsPipelineClient {
         self.surfaces.clear();
         // The compositor reset below drops their budget charge with everything else.
         self.avc444_frames.clear();
+        self.avc444_luma.clear();
         self.cache_import_attempted = false;
         self.offered_cache_keys = None;
         self.compositor.reset_protocol();
@@ -886,10 +1138,11 @@ impl GraphicsPipelineClient {
             .unwrap_or_else(|| Err(DecoderError::msg("no picture")))
             .map_err(|e| pdu_other_err!("H.264 decode", source: e))
             .and_then(|frame| {
-                self.paint_avc420(
+                self.present_avc420(
                     picture.surface_id,
                     &picture.destination_rectangle,
                     &picture.region_rectangles,
+                    &picture.quant_quality,
                     &frame,
                 )
             });
@@ -988,7 +1241,7 @@ impl GraphicsPipelineClient {
                 Ok(self.cache_import_offer().into_iter().collect())
             }
             GfxPdu::ResetGraphics(reset) => {
-                self.handle_reset_graphics(reset.width, reset.height)?;
+                self.handle_reset_graphics(&reset)?;
                 Ok(vec![])
             }
             GfxPdu::CreateSurface(create) => {
@@ -1008,6 +1261,7 @@ impl GraphicsPipelineClient {
                 self.frame_stats = FrameStats::started_now();
                 self.progressive_decoder.begin_frame();
                 trace!(frame_id = start.frame_id, "StartFrame");
+                self.handler.on_start_frame(start.frame_id, start.timestamp);
                 Ok(vec![])
             }
             GfxPdu::WireToSurface1(wire) => {
@@ -1027,8 +1281,9 @@ impl GraphicsPipelineClient {
             GfxPdu::SolidFill(pdu) => {
                 trace!(surface_id = pdu.surface_id, "SolidFill");
                 self.frame_stats.commands.insert(CommandKind::SolidFill);
-                self.compositor
-                    .solid_fill(pdu.surface_id, &pdu.fill_pixel, &pdu.rectangles);
+                if let Some(compositor) = self.canvases() {
+                    compositor.solid_fill(pdu.surface_id, &pdu.fill_pixel, &pdu.rectangles);
+                }
                 self.handler.on_solid_fill(&pdu);
                 Ok(vec![])
             }
@@ -1039,12 +1294,14 @@ impl GraphicsPipelineClient {
                     "SurfaceToSurface"
                 );
                 self.frame_stats.commands.insert(CommandKind::SurfaceToSurface);
-                self.compositor.surface_to_surface(
-                    pdu.source_surface_id,
-                    pdu.destination_surface_id,
-                    &pdu.source_rectangle,
-                    &pdu.destination_points,
-                );
+                if let Some(compositor) = self.canvases() {
+                    compositor.surface_to_surface(
+                        pdu.source_surface_id,
+                        pdu.destination_surface_id,
+                        &pdu.source_rectangle,
+                        &pdu.destination_points,
+                    );
+                }
                 self.handler.on_surface_to_surface(&pdu);
                 Ok(vec![])
             }
@@ -1057,8 +1314,9 @@ impl GraphicsPipelineClient {
                     "SurfaceToCache"
                 );
                 self.frame_stats.commands.insert(CommandKind::SurfaceToCache);
-                self.compositor
-                    .surface_to_cache(pdu.surface_id, pdu.cache_slot, pdu.cache_key, &pdu.source_rectangle);
+                if let Some(compositor) = self.canvases() {
+                    compositor.surface_to_cache(pdu.surface_id, pdu.cache_slot, pdu.cache_key, &pdu.source_rectangle);
+                }
                 self.handler.on_surface_to_cache(&pdu);
                 Ok(vec![])
             }
@@ -1069,14 +1327,17 @@ impl GraphicsPipelineClient {
                     "CacheToSurface"
                 );
                 self.frame_stats.commands.insert(CommandKind::CacheToSurface);
-                self.compositor
-                    .cache_to_surface(pdu.cache_slot, pdu.surface_id, &pdu.destination_points);
+                if let Some(compositor) = self.canvases() {
+                    compositor.cache_to_surface(pdu.cache_slot, pdu.surface_id, &pdu.destination_points);
+                }
                 self.handler.on_cache_to_surface(&pdu);
                 Ok(vec![])
             }
             GfxPdu::EvictCacheEntry(pdu) => {
                 trace!(cache_slot = pdu.cache_slot, "EvictCacheEntry");
-                self.compositor.evict_cache_entry(pdu.cache_slot);
+                if let Some(compositor) = self.canvases() {
+                    compositor.evict_cache_entry(pdu.cache_slot);
+                }
                 self.handler.on_evict_cache_entry(&pdu);
                 Ok(vec![])
             }
@@ -1197,13 +1458,15 @@ impl GraphicsPipelineClient {
         Ok(())
     }
 
-    fn handle_reset_graphics(&mut self, width: u32, height: u32) -> PduResult<()> {
+    fn handle_reset_graphics(&mut self, pdu: &crate::pdu::ResetGraphicsPdu) -> PduResult<()> {
+        let (width, height) = (pdu.width, pdu.height);
         let output_size = Compositor::materializable_output_size(width, height);
 
         // Per spec, ResetGraphics implicitly destroys all surfaces
         self.surfaces.clear();
         // The compositor reset below recomputes its budget without them.
         self.avc444_frames.clear();
+        self.avc444_luma.clear();
         self.compositor.reset(width, height);
         self.pending_output_reset = output_size;
 
@@ -1228,8 +1491,9 @@ impl GraphicsPipelineClient {
         // server redundantly re-sent every glyph.
 
         if output_size.is_some() {
-            debug!(width, height, "Graphics reset");
+            debug!(width, height, monitors = pdu.monitors.len(), "Graphics reset");
             self.handler.on_reset_graphics(width, height);
+            self.handler.on_reset_graphics_layout(pdu);
             Ok(())
         } else {
             self.handler.on_reset_graphics_rejected(width, height);
@@ -1326,6 +1590,7 @@ impl GraphicsPipelineClient {
     }
 
     fn release_avc444_frame(&mut self, surface_id: u16) {
+        self.avc444_luma.remove(&surface_id);
         if let Some(frame) = self.avc444_frames.remove(&surface_id) {
             self.compositor.release(frame.allocated_bytes());
         }
@@ -1336,7 +1601,9 @@ impl GraphicsPipelineClient {
             surface.is_mapped = true;
             surface.output_origin_x = origin_x;
             surface.output_origin_y = origin_y;
-            self.compositor.map_surface(surface_id, origin_x, origin_y);
+            if !self.external {
+                self.compositor.map_surface(surface_id, origin_x, origin_y);
+            }
             debug!(surface_id, origin_x, origin_y, "Surface mapped to output");
             self.handler.on_surface_mapped(surface_id, origin_x, origin_y);
         } else {
@@ -1353,8 +1620,10 @@ impl GraphicsPipelineClient {
     ) {
         if let Some(surface) = self.surfaces.get_mut(&surface_id) {
             surface.is_mapped = true;
-            self.compositor
-                .map_surface_to_window(surface_id, window_id, mapped, target);
+            if !self.external {
+                self.compositor
+                    .map_surface_to_window(surface_id, window_id, mapped, target);
+            }
             debug!(surface_id, window_id, ?mapped, ?target, "Surface mapped to window");
         } else {
             warn!(surface_id, "MapSurfaceToWindow for unknown surface");
@@ -1366,13 +1635,15 @@ impl GraphicsPipelineClient {
             surface.is_mapped = true;
             surface.output_origin_x = pdu.output_origin_x;
             surface.output_origin_y = pdu.output_origin_y;
-            self.compositor.map_surface_scaled(
-                pdu.surface_id,
-                pdu.output_origin_x,
-                pdu.output_origin_y,
-                pdu.target_width,
-                pdu.target_height,
-            );
+            if !self.external {
+                self.compositor.map_surface_scaled(
+                    pdu.surface_id,
+                    pdu.output_origin_x,
+                    pdu.output_origin_y,
+                    pdu.target_width,
+                    pdu.target_height,
+                );
+            }
             debug!(
                 surface_id = pdu.surface_id,
                 origin_x = pdu.output_origin_x,
@@ -1434,16 +1705,17 @@ impl GraphicsPipelineClient {
             Codec1Type::RemoteFx => self.decode_remotefx(pdu.surface_id, &pdu.destination_rectangle, &pdu.bitmap_data),
             Codec1Type::Alpha => self.decode_alpha(pdu.surface_id, &pdu.destination_rectangle, &pdu.bitmap_data),
             Codec1Type::Avc444 | Codec1Type::Avc444v2 => {
-                if !self
-                    .h264_decoder
-                    .as_ref()
-                    .is_some_and(|decoder| decoder.supports_yuv420())
-                {
+                if !self.decodes_avc444() {
                     trace!("No H.264 decoder returning YUV planes, forwarding AVC444 to handler");
                     self.handler.on_unhandled_pdu(&GfxPdu::WireToSurface1(pdu));
                     return Ok(());
                 }
-                self.decode_avc444(pdu.codec_id, pdu.surface_id, &pdu.bitmap_data)
+                self.decode_avc444(
+                    pdu.codec_id,
+                    pdu.surface_id,
+                    &pdu.destination_rectangle,
+                    &pdu.bitmap_data,
+                )
             }
             Codec1Type::Uncompressed => {
                 self.handle_uncompressed(pdu);
@@ -1515,8 +1787,10 @@ impl GraphicsPipelineClient {
                     width,
                     height,
                 };
-                self.compositor
-                    .apply_bitmap(update.surface_id, &update.destination_rectangle, &update.data);
+                if !self.external {
+                    self.compositor
+                        .apply_bitmap(update.surface_id, &update.destination_rectangle, &update.data);
+                }
                 self.handler.on_bitmap_updated(&update);
                 self.frame_stats.add_region();
             };
@@ -1582,6 +1856,7 @@ impl GraphicsPipelineClient {
         let stream = Avc420BitmapStream::decode(&mut cursor).map_err(|e| decode_err!(e))?;
         let behind_held_commands = !self.releasing && !self.held.is_empty();
         self.frame_stats.add_h264_bytes(stream.data.len());
+        let external = self.external;
 
         // Taken before the decoder borrows `self`, and put back once the picture is painted.
         let mut picture = core::mem::take(&mut self.yuv420_scratch[0]);
@@ -1593,14 +1868,25 @@ impl GraphicsPipelineClient {
         // A decoder returning YUV planes is converted with the transform MS-RDPEGFX
         // specifies, whatever matrix it would convert with itself.
         let decoding = Stopwatch::start();
-        let status = if decoder.supports_yuv420() {
+        let status = if external && decoder.supports_opaque_pictures() {
+            let outcome = decoder.decode_picture(stream.data);
+            self.frame_stats.add_decode(decoding.elapsed());
+            self.yuv420_scratch[0] = picture;
+            DecodeStatus::Ready(outcome.map_err(|e| pdu_other_err!("H.264 decode", source: e))?)
+        } else if decoder.supports_yuv420() {
             let outcome = decoder.decode_yuv420_into(stream.data, &mut picture);
             self.frame_stats.add_decode(decoding.elapsed());
             outcome.map_err(|e| pdu_other_err!("H.264 decode", source: e))?;
             if !behind_held_commands {
                 // Paint straight from the scratch picture, then keep its planes for the next decode.
                 let frame = DecodedPicture::Yuv420(picture);
-                let result = self.paint_avc420(surface_id, dest_rect, &stream.rectangles, &frame);
+                let result = self.present_avc420(
+                    surface_id,
+                    dest_rect,
+                    &stream.rectangles,
+                    &stream.quant_qual_vals,
+                    &frame,
+                );
                 if let DecodedPicture::Yuv420(picture) = frame {
                     self.yuv420_scratch[0] = picture;
                 }
@@ -1611,12 +1897,19 @@ impl GraphicsPipelineClient {
         } else {
             let submitted = decoder.submit(stream.data);
             self.frame_stats.add_decode(decoding.elapsed());
+            self.yuv420_scratch[0] = picture;
             submitted.map_err(|e| pdu_other_err!("H.264 decode", source: e))?
         };
 
         let returned = match status {
             DecodeStatus::Ready(frame) if !behind_held_commands => {
-                return self.paint_avc420(surface_id, dest_rect, &stream.rectangles, &frame);
+                return self.present_avc420(
+                    surface_id,
+                    dest_rect,
+                    &stream.rectangles,
+                    &stream.quant_qual_vals,
+                    &frame,
+                );
             }
             DecodeStatus::Ready(frame) => Some(Ok(frame)),
             DecodeStatus::Pending => None,
@@ -1631,6 +1924,8 @@ impl GraphicsPipelineClient {
             decoder: key,
             destination_rectangle: dest_rect.clone(),
             region_rectangles: stream.rectangles,
+            // Only an external compositor receives them.
+            quant_quality: if external { stream.quant_qual_vals } else { Vec::new() },
             frame: returned,
             waiting_since: None,
             flushed: false,
@@ -1644,6 +1939,34 @@ impl GraphicsPipelineClient {
         Ok(())
     }
 
+    /// Paints a decoded AVC420 picture, or hands it to an external compositor.
+    fn present_avc420(
+        &mut self,
+        surface_id: u16,
+        dest_rect: &ExclusiveRectangle,
+        region_rectangles: &[ExclusiveRectangle],
+        quant_quality: &[crate::pdu::QuantQuality],
+        frame: &DecodedPicture,
+    ) -> PduResult<()> {
+        if !self.external {
+            return self.paint_avc420(surface_id, dest_rect, region_rectangles, frame);
+        }
+        check_avc420_picture_size(dest_rect, frame)?;
+        self.handler.on_avc420_picture(&Avc420Update {
+            surface_id,
+            destination_rectangle: dest_rect,
+            view: H264View {
+                region_rectangles,
+                quant_quality,
+                picture: frame,
+            },
+        });
+        for _ in 0..region_rectangles.len().max(1) {
+            self.frame_stats.add_region();
+        }
+        Ok(())
+    }
+
     /// Paints a decoded AVC420 picture within its region rectangles.
     fn paint_avc420(
         &mut self,
@@ -1652,24 +1975,14 @@ impl GraphicsPipelineClient {
         region_rectangles: &[ExclusiveRectangle],
         frame: &DecodedPicture,
     ) -> PduResult<()> {
+        if let DecodedPicture::Opaque(_) = frame {
+            return Err(opaque_picture_error());
+        }
+        check_avc420_picture_size(dest_rect, frame)?;
         // MS-RDPEGFX 2.2.1.4.1: RDPGFX_RECT16 right/bottom are exclusive (one-past-end),
         // so dimensions are right-left / bottom-top despite the parsed type's name.
         let dest_width = dest_rect.right - dest_rect.left;
         let dest_height = dest_rect.bottom - dest_rect.top;
-
-        // Decoded frame must be at least as large as the destination rectangle.
-        // Larger is expected (macroblock alignment) and handled by cropping.
-        // Smaller means the server sent mismatched dimensions.
-        if frame.width() < u32::from(dest_width) || frame.height() < u32::from(dest_height) {
-            return Err(pdu_other_err!(
-                "decoded frame smaller than destination rectangle",
-                source: DecoderError::msg(format!(
-                    "frame_width={}, frame_height={}, dest_width={dest_width}, dest_height={dest_height}",
-                    frame.width(),
-                    frame.height(),
-                )),
-            ));
-        }
 
         // MS-RDPEGFX 2.2.4.4 (RFX_AVC420_METABLOCK): `regionRects` lists the
         // sub-regions of the frame that actually changed. Each rectangle is in
@@ -1728,6 +2041,7 @@ impl GraphicsPipelineClient {
                     right: dest_width,
                     bottom: dest_height,
                 }),
+                DecodedPicture::Opaque(_) => return Err(opaque_picture_error()),
             };
             emit_avc420(dest_rect.clone(), cropped_data, converting);
             return Ok(());
@@ -1776,6 +2090,7 @@ impl GraphicsPipelineClient {
             let data = match frame {
                 DecodedPicture::Rgba(frame) => copy_frame_region(frame.data(), frame.width(), &clipped),
                 DecodedPicture::Yuv420(picture) => picture.region_to_rgba(&clipped),
+                DecodedPicture::Opaque(_) => return Err(opaque_picture_error()),
             };
             emit_avc420(clipped, data, converting);
         }
@@ -1790,7 +2105,13 @@ impl GraphicsPipelineClient {
     /// are painted.
     ///
     /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
-    fn decode_avc444(&mut self, codec_id: Codec1Type, surface_id: u16, bitmap_data: &[u8]) -> PduResult<()> {
+    fn decode_avc444(
+        &mut self,
+        codec_id: Codec1Type,
+        surface_id: u16,
+        dest_rect: &ExclusiveRectangle,
+        bitmap_data: &[u8],
+    ) -> PduResult<()> {
         let mut cursor = ReadCursor::new(bitmap_data);
         let stream = Avc444BitmapStream::decode(&mut cursor).map_err(|e| decode_err!(e))?;
         let layout = if codec_id == Codec1Type::Avc444 {
@@ -1813,6 +2134,9 @@ impl GraphicsPipelineClient {
         self.frame_stats.add_h264_bytes(
             main.map_or(0, |main| main.data.len()) + auxiliary.map_or(0, |auxiliary| auxiliary.data.len()),
         );
+        if self.external {
+            return self.hand_over_avc444(layout, stream.encoding, surface_id, dest_rect, (main, auxiliary));
+        }
         // Taken before the decoder borrows `self`, and put back once the views are applied.
         let [mut main_scratch, mut auxiliary_scratch] = core::mem::take(&mut self.yuv420_scratch);
         // The caller forwards AVC444 to the handler unless a YUV decoder is present.
@@ -1918,6 +2242,106 @@ impl GraphicsPipelineClient {
         Ok(())
     }
 
+    /// Decodes the views of an AVC444 update and hands them to an external compositor, which
+    /// keeps the combined picture.
+    fn hand_over_avc444(
+        &mut self,
+        layout: Avc444Layout,
+        encoding: Encoding,
+        surface_id: u16,
+        dest_rect: &ExclusiveRectangle,
+        (main, auxiliary): (Option<&Avc420BitmapStream<'_>>, Option<&Avc420BitmapStream<'_>>),
+    ) -> PduResult<()> {
+        // Taken before the decoder borrows `self`, and put back once the views are handed over.
+        let [mut main_scratch, mut auxiliary_scratch] = core::mem::take(&mut self.yuv420_scratch);
+        let decoder = self
+            .surface_h264_decoder(surface_id)?
+            .ok_or_else(|| pdu_other_err!("no H.264 decoder for AVC444"))?;
+        let opaque = decoder.supports_opaque_pictures();
+        let decoding = Stopwatch::start();
+        let main_picture = main
+            .map(|main| decode_view(decoder.as_mut(), opaque, main.data, &mut main_scratch))
+            .transpose();
+        let auxiliary_picture = if main_picture.is_ok() {
+            auxiliary
+                .map(|auxiliary| decode_view(decoder.as_mut(), opaque, auxiliary.data, &mut auxiliary_scratch))
+                .transpose()
+        } else {
+            Ok(None)
+        };
+        self.frame_stats.add_decode(decoding.elapsed());
+
+        let main_picture = match main_picture {
+            Ok(picture) => picture,
+            Err(error) => {
+                self.yuv420_scratch = [main_scratch, auxiliary_scratch];
+                return Err(pdu_other_err!("H.264 decode", source: error));
+            }
+        };
+        let auxiliary_picture = match auxiliary_picture {
+            Ok(picture) => picture,
+            Err(error) => {
+                self.yuv420_scratch = [reclaim_scratch(main_picture, main_scratch), auxiliary_scratch];
+                return Err(pdu_other_err!("H.264 decode", source: error));
+            }
+        };
+
+        let result = self.deliver_avc444(Avc444Update {
+            surface_id,
+            destination_rectangle: dest_rect,
+            layout,
+            encoding,
+            main: main.zip(main_picture.as_ref()).map(|(stream, picture)| H264View {
+                region_rectangles: &stream.rectangles,
+                quant_quality: &stream.quant_qual_vals,
+                picture,
+            }),
+            auxiliary: auxiliary
+                .zip(auxiliary_picture.as_ref())
+                .map(|(stream, picture)| H264View {
+                    region_rectangles: &stream.rectangles,
+                    quant_quality: &stream.quant_qual_vals,
+                    picture,
+                }),
+        });
+        // Keep the planes of both pictures for the next update.
+        self.yuv420_scratch = [
+            reclaim_scratch(main_picture, main_scratch),
+            reclaim_scratch(auxiliary_picture, auxiliary_scratch),
+        ];
+        result
+    }
+
+    fn deliver_avc444(&mut self, update: Avc444Update<'_>) -> PduResult<()> {
+        // Both views describe one picture. Views of two different sizes are two pictures, and
+        // combining them paints the wrong chroma over the main view.
+        if let (Some(main), Some(auxiliary)) = (&update.main, &update.auxiliary)
+            && (main.picture.width(), main.picture.height()) != (auxiliary.picture.width(), auxiliary.picture.height())
+        {
+            return Err(pdu_other_err!("AVC444 views differ in size"));
+        }
+        // A chroma-only update refines the luma already there, and with none it would paint
+        // chroma over black. Checked after decoding, as with the built-in compositor, so the
+        // decoder still sees the whole stream.
+        if update.main.is_none() && !self.avc444_luma.contains(&update.surface_id) {
+            return Err(pdu_other_err!("AVC444 chroma without a luma picture"));
+        }
+        self.handler.on_avc444_picture(&update);
+        if update.main.is_some() {
+            self.avc444_luma.insert(update.surface_id);
+        }
+        let regions = update
+            .main
+            .iter()
+            .chain(&update.auxiliary)
+            .map(|view| view.region_rectangles.len())
+            .sum::<usize>();
+        for _ in 0..regions {
+            self.frame_stats.add_region();
+        }
+        Ok(())
+    }
+
     fn decode_clearcodec(
         &mut self,
         surface_id: u16,
@@ -1946,7 +2370,9 @@ impl GraphicsPipelineClient {
             height: dest_height,
         };
 
-        self.compositor.apply_bitmap(surface_id, dest_rect, &update.data);
+        if let Some(compositor) = self.canvases() {
+            compositor.apply_bitmap(surface_id, dest_rect, &update.data);
+        }
         self.handler.on_bitmap_updated(&update);
         self.frame_stats.add_region();
         Ok(())
@@ -1993,7 +2419,9 @@ impl GraphicsPipelineClient {
             height: dest_height,
         };
 
-        self.compositor.apply_bitmap(surface_id, dest_rect, &update.data);
+        if let Some(compositor) = self.canvases() {
+            compositor.apply_bitmap(surface_id, dest_rect, &update.data);
+        }
         self.handler.on_bitmap_updated(&update);
         self.frame_stats.add_region();
         Ok(())
@@ -2144,8 +2572,10 @@ impl GraphicsPipelineClient {
                         codec_id: Codec1Type::RemoteFx,
                         data: copy_frame_region(pixels, tile_size, &local),
                     };
-                    self.compositor
-                        .apply_bitmap(surface_id, &update.destination_rectangle, &update.data);
+                    if !self.external {
+                        self.compositor
+                            .apply_bitmap(surface_id, &update.destination_rectangle, &update.data);
+                    }
                     self.handler.on_bitmap_updated(&update);
                     self.frame_stats.add_region();
                 }
@@ -2162,6 +2592,9 @@ impl GraphicsPipelineClient {
     /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
     /// [3.3.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/3fdfcd8d-ec4f-4b7a-8e0d-0385a840ec81
     fn decode_alpha(&mut self, surface_id: u16, dest_rect: &ExclusiveRectangle, bitmap_data: &[u8]) -> PduResult<()> {
+        if self.external {
+            return self.decode_alpha_values(surface_id, dest_rect, bitmap_data);
+        }
         let composited = self
             .compositor
             .apply_alpha(surface_id, dest_rect, bitmap_data)
@@ -2186,6 +2619,38 @@ impl GraphicsPipelineClient {
         Ok(())
     }
 
+    /// Decode an Alpha codec command into the opacity values of its destination, for a handler
+    /// that composes.
+    ///
+    /// Like the built-in compositor, which writes only into a surface it accepted, only a surface
+    /// the ledger admitted gets an update, so the allocation is bounded by the budget.
+    fn decode_alpha_values(
+        &mut self,
+        surface_id: u16,
+        dest_rect: &ExclusiveRectangle,
+        bitmap_data: &[u8],
+    ) -> PduResult<()> {
+        let bounds = self
+            .surfaces
+            .get(&surface_id)
+            .filter(|_| self.compositor.has_surface(surface_id))
+            .map_or((0, 0), |surface| (surface.width, surface.height));
+        let decoded = crate::compositor::decode_alpha_values(bitmap_data, dest_rect, bounds)
+            .map_err(|e| pdu_other_err!("Alpha decode", source: e))?;
+        if let Some((destination_rectangle, data)) = decoded {
+            let update = AlphaUpdate {
+                surface_id,
+                width: destination_rectangle.right - destination_rectangle.left,
+                height: destination_rectangle.bottom - destination_rectangle.top,
+                destination_rectangle,
+                data,
+            };
+            self.handler.on_alpha_updated(&update);
+            self.frame_stats.add_region();
+        }
+        Ok(())
+    }
+
     /// Build the `CacheImportOffer` sent right after `CapabilitiesConfirm` ([MS-RDPEGFX] [3.3.5.16]),
     /// or `None` without a persistent cache, a confirmed capability set, or stored entries.
     ///
@@ -2193,6 +2658,10 @@ impl GraphicsPipelineClient {
     /// [3.3.5.16]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/adf5cc51-d0b1-4533-987f-16296bbe6966
     #[expect(clippy::as_conversions, reason = "Box<GfxPdu> to Box<dyn DvcEncode> coercion")]
     fn cache_import_offer(&mut self) -> Option<DvcMessage> {
+        // Saving the cache back would need the pixels, which only an external compositor has.
+        if self.external {
+            return None;
+        }
         let store = self.persistent_cache.as_mut()?;
         // The cache limits depend on the confirmed flags, so without them nothing is offered.
         self.negotiated_caps.as_ref()?;
@@ -2290,6 +2759,9 @@ impl GraphicsPipelineClient {
                         .import_cache_entry(cache_slot, cache_key, entry.width, entry.height, entry.data)
                     {
                         imported += 1;
+                        if let Some(bitmap) = self.compositor.cache_slot(cache_slot) {
+                            self.handler.on_cache_entry_imported(cache_slot, &bitmap);
+                        }
                     } else {
                         trace!(cache_key, cache_slot, "Persistent cache entry rejected");
                     }
@@ -2322,6 +2794,9 @@ impl GraphicsPipelineClient {
     /// An empty cache is not saved, so a session that ends before the server cached anything
     /// keeps the entries a previous session stored.
     fn save_persistent_cache(&mut self) {
+        if self.external {
+            return;
+        }
         let Some(store) = self.persistent_cache.as_mut() else {
             return;
         };
@@ -2381,8 +2856,9 @@ impl GraphicsPipelineClient {
             height: dest_height,
         };
 
-        self.compositor
-            .apply_bitmap(update.surface_id, &update.destination_rectangle, &update.data);
+        if let Some(compositor) = self.canvases() {
+            compositor.apply_bitmap(update.surface_id, &update.destination_rectangle, &update.data);
+        }
         self.handler.on_bitmap_updated(&update);
         self.frame_stats.add_region();
     }
@@ -2395,7 +2871,9 @@ impl GraphicsPipelineClient {
         self.progressive_decoder.end_frame();
 
         // Commit the frame's compositor deltas so `drain_output` can surface them.
-        self.compositor.end_frame();
+        if let Some(compositor) = self.canvases() {
+            compositor.end_frame();
+        }
 
         self.handler.on_frame_complete(frame_id);
 
@@ -2445,16 +2923,20 @@ impl DvcProcessor for GraphicsPipelineClient {
             self.h264_decoder = None;
         }
 
+        if self.external && self.persistent_cache.is_some() {
+            debug!("External composition does not use the persistent graphics cache");
+        }
+
         // Keep only the sets this client can honor: AVC420 needs a decoder, and AVC444
-        // needs one returning the YUV planes the two views are combined from.
+        // needs one returning the YUV planes the two views are combined from, or, for an
+        // external compositor, the opaque pictures it combines itself.
         let avc420 = self.h264_decoder.is_some();
-        let avc444 = self
-            .h264_decoder
-            .as_ref()
-            .is_some_and(|decoder| decoder.supports_yuv420());
-        let mut caps: Vec<CapabilitySet> = self
-            .handler
-            .capabilities()
+        let avc444 = self.decodes_avc444();
+        let advertised = match &self.advertised_capabilities {
+            Some(capabilities) => capabilities.clone(),
+            None => self.handler.capabilities(),
+        };
+        let mut caps: Vec<CapabilitySet> = advertised
             .into_iter()
             .filter(|cap| {
                 let codecs = CodecCapabilities::from_capability_set(cap);
@@ -2553,6 +3035,61 @@ fn convert_uncompressed_to_rgba(src: &[u8]) -> Vec<u8> {
         dst.extend_from_slice(&[r, g, b, 0xFF]);
     }
     dst
+}
+
+/// Decoded frame must be at least as large as the destination rectangle.
+/// Larger is expected (macroblock alignment) and handled by cropping.
+/// Smaller means the server sent mismatched dimensions.
+fn check_avc420_picture_size(dest_rect: &ExclusiveRectangle, frame: &DecodedPicture) -> PduResult<()> {
+    // MS-RDPEGFX 2.2.1.4.1: RDPGFX_RECT16 right/bottom are exclusive (one-past-end),
+    // so dimensions are right-left / bottom-top despite the parsed type's name.
+    let dest_width = dest_rect.right.saturating_sub(dest_rect.left);
+    let dest_height = dest_rect.bottom.saturating_sub(dest_rect.top);
+    if frame.width() < u32::from(dest_width) || frame.height() < u32::from(dest_height) {
+        return Err(pdu_other_err!(
+            "decoded frame smaller than destination rectangle",
+            source: DecoderError::msg(format!(
+                "frame_width={}, frame_height={}, dest_width={dest_width}, dest_height={dest_height}",
+                frame.width(),
+                frame.height(),
+            )),
+        ));
+    }
+    Ok(())
+}
+
+/// The error for an opaque picture reaching the built-in compositor.
+fn opaque_picture_error() -> ironrdp_pdu::PduError {
+    pdu_other_err!(
+        "the H.264 decoder returned an opaque (GPU) picture, which only external composition can paint; \
+         see GraphicsPipelineClient::with_external_composition"
+    )
+}
+
+/// Decodes one AVC444 view for an external compositor: with [`H264Decoder::decode_picture`] for a
+/// decoder returning opaque pictures, otherwise into `scratch`'s planes, which the returned
+/// picture then holds.
+fn decode_view(
+    decoder: &mut dyn H264Decoder,
+    opaque: bool,
+    data: &[u8],
+    scratch: &mut Yuv420Frame,
+) -> DecoderResult<DecodedPicture> {
+    if opaque {
+        decoder.decode_picture(data)
+    } else {
+        decoder.decode_yuv420_into(data, scratch)?;
+        Ok(DecodedPicture::Yuv420(core::mem::take(scratch)))
+    }
+}
+
+/// The planes to decode the next view into: those of `picture` when [`decode_view`] put the
+/// scratch planes there, otherwise `scratch`.
+fn reclaim_scratch(picture: Option<DecodedPicture>, scratch: Yuv420Frame) -> Yuv420Frame {
+    match picture {
+        Some(DecodedPicture::Yuv420(planes)) => planes,
+        _ => scratch,
+    }
 }
 
 fn decoder_for<'a>(
@@ -3999,6 +4536,52 @@ mod tests {
         });
         assert!(wire_progressive(&mut client, progressive_tile_stream(0, 0, rect(0, 0, 64, 64), 0)).is_ok());
         assert_eq!(client.dropped_updates(), 0);
+        assert!(updates.lock().unwrap().is_empty());
+    }
+
+    /// External composition decodes Progressive for an admitted surface, hands the tiles over as
+    /// RGBA, and composes nothing; a surface past the budget keeps no tile state, as without it.
+    #[test]
+    fn external_composition_decodes_progressive_only_for_admitted_surfaces() {
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let mut client = progressive_client().with_external_composition();
+        client
+            .handle_pdu(GfxPdu::ResetGraphics(crate::pdu::ResetGraphicsPdu {
+                width: 64,
+                height: 64,
+                monitors: vec![],
+            }))
+            .unwrap();
+        client
+            .handle_pdu(GfxPdu::CreateSurface(crate::pdu::CreateSurfacePdu {
+                surface_id: 1,
+                width: 64,
+                height: 64,
+                pixel_format: PixelFormat::XRgb,
+            }))
+            .unwrap();
+        client.handler = Box::new(CapturingHandler {
+            updates: Arc::clone(&updates),
+            unhandled: Arc::new(Mutex::new(0)),
+        });
+
+        start_frame(&mut client, 1);
+        assert!(wire_progressive(&mut client, progressive_tile_stream(0, 0, rect(0, 0, 64, 64), 0)).is_ok());
+        end_frame(&mut client, 1);
+        assert_eq!(updates.lock().unwrap().len(), 1, "the tile reaches the handler");
+        assert!(client.drain_output().is_empty(), "nothing is composed");
+
+        // 16384 x 16384 is 1 GiB of pixel data, past the budget.
+        client
+            .handle_pdu(GfxPdu::CreateSurface(crate::pdu::CreateSurfacePdu {
+                surface_id: 1,
+                width: 16384,
+                height: 16384,
+                pixel_format: PixelFormat::XRgb,
+            }))
+            .unwrap();
+        updates.lock().unwrap().clear();
+        assert!(wire_progressive(&mut client, progressive_tile_stream(0, 0, rect(0, 0, 64, 64), 0)).is_ok());
         assert!(updates.lock().unwrap().is_empty());
     }
 

@@ -7,13 +7,13 @@ use ironrdp_core::{Encode as _, MonotonicInstant};
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 
 use crate::decode::{DecodedPicture, DecoderError, DecoderResult};
-use crate::pdu::GfxPdu;
+use crate::pdu::{GfxPdu, QuantQuality};
 
 /// Upper bound on the commands held back behind H.264 pictures still decoding.
 const MAX_HELD_COMMANDS: usize = 16384;
 
-/// Upper bound on the encoded size of the commands held back, with the region rectangles of the
-/// held pictures.
+/// Upper bound on the encoded size of the commands held back, with the region rectangles (and,
+/// for an external compositor, their quantization values) of the held pictures.
 const MAX_HELD_COMMAND_BYTES: usize = 32 << 20;
 
 /// Upper bound on the pictures submitted to a decoder and not returned yet, across all surfaces.
@@ -21,7 +21,8 @@ const MAX_HELD_COMMAND_BYTES: usize = 32 << 20;
 const MAX_PENDING_PICTURES: usize = 16;
 
 /// Upper bound on the bytes of the decoded pictures waiting behind an earlier one.
-/// Sixteen 1080p RGBA pictures, or about forty in YUV 4:2:0.
+/// Sixteen 1080p RGBA pictures, or about forty in YUV 4:2:0. An opaque picture counts as its
+/// YUV 4:2:0 size ([`DecodedPicture::allocated_bytes`]).
 const MAX_HELD_PICTURE_BYTES: usize = 128 << 20;
 
 /// How long the graphics pipeline waits for an asynchronous H.264 decoder ([`H264Decoder::submit`]).
@@ -78,6 +79,8 @@ pub(super) struct HeldPicture {
     pub(super) decoder: DecoderKey,
     pub(super) destination_rectangle: ExclusiveRectangle,
     pub(super) region_rectangles: Vec<ExclusiveRectangle>,
+    /// The quantization values of the region rectangles, kept only for an external compositor.
+    pub(super) quant_quality: Vec<QuantQuality>,
     /// `None` until the decoder returns the picture.
     pub(super) frame: Option<DecoderResult<DecodedPicture>>,
     pub(super) waiting_since: Option<MonotonicInstant>,
@@ -87,6 +90,7 @@ pub(super) struct HeldPicture {
 impl HeldPicture {
     fn rectangle_bytes(&self) -> usize {
         self.region_rectangles.len() * size_of::<ExclusiveRectangle>()
+            + self.quant_quality.len() * size_of::<QuantQuality>()
     }
 }
 

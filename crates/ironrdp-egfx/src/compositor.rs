@@ -189,6 +189,11 @@ struct OutputMapping {
 }
 
 impl Surface {
+    /// The bytes charged for this surface: its canvas size, whether or not it holds the canvas.
+    fn charged_bytes(&self) -> usize {
+        usize::from(self.width) * usize::from(self.height) * BYTES_PER_PIXEL
+    }
+
     /// A mutable view of this surface's pixel buffer, for the blit/fill helpers.
     fn canvas_mut(&mut self) -> CanvasMut<'_> {
         CanvasMut {
@@ -247,14 +252,31 @@ pub(crate) struct Compositor {
     small_bitmap_cache: bool,
     /// Window deltas from completed frames, awaiting drain.
     ready_windows: Vec<WindowUpdate>,
+    /// Whether this compositor only admits surfaces against the budget, for a client whose
+    /// handler composes: surfaces are charged their canvas size but hold no pixels, and the
+    /// client calls none of the methods that paint, copy, cache or map.
+    ///
+    /// INVARIANT: when set, every surface's `data` is empty, and `cache`, `frame`, `ready` and
+    /// `ready_windows` stay empty.
+    ledger_only: bool,
 }
 
 impl Compositor {
+    /// A compositor that admits surfaces against the budget without allocating their pixels,
+    /// for a client whose handler composes.
+    pub(crate) fn ledger_only() -> Self {
+        Self {
+            ledger_only: true,
+            ..Self::default()
+        }
+    }
+
     /// Discard channel pixels while retaining the last announced output extent.
     pub(crate) fn reset_protocol(&mut self) {
         *self = Self {
             output_width: self.output_width,
             output_height: self.output_height,
+            ledger_only: self.ledger_only,
             ..Self::default()
         };
     }
@@ -375,7 +397,7 @@ impl Compositor {
         // so re-creating one must not charge twice for the same slot.
         // A refused re-creation also drops the previous canvas, so its commands become no-ops.
         if let Some(previous) = self.surfaces.remove(&id) {
-            self.release(previous.data.len());
+            self.release(previous.charged_bytes());
         }
 
         if width == 0 || height == 0 || width > MAX_SURFACE_DIM || height > MAX_SURFACE_DIM {
@@ -392,7 +414,8 @@ impl Compositor {
             Surface {
                 width,
                 height,
-                data: vec![0; len],
+                // A ledger charges the canvas without allocating it.
+                data: if self.ledger_only { Vec::new() } else { vec![0; len] },
                 mapping: None,
                 window: None,
                 has_alpha: false,
@@ -408,7 +431,7 @@ impl Compositor {
     /// Handle `DeleteSurface`.
     pub(crate) fn delete_surface(&mut self, id: u16) {
         if let Some(surface) = self.surfaces.remove(&id) {
-            self.release(surface.data.len());
+            self.release(surface.charged_bytes());
         }
     }
 
@@ -693,6 +716,7 @@ impl Compositor {
     /// The slot is released first, for the same reason as `create_surface`: `BTreeMap::insert`
     /// drops whatever occupied it, so caching repeatedly into one slot must not accumulate charge.
     fn claim_slot(&mut self, cache_slot: u16, len: usize) -> bool {
+        debug_assert!(!self.ledger_only, "a ledger caches no pixels");
         self.evict_cache_entry(cache_slot);
         self.charge(len)
     }
@@ -725,6 +749,16 @@ impl Compositor {
                 data: &tile.data,
             })
             .collect()
+    }
+
+    /// The bitmap in a cache slot, if it holds one.
+    pub(crate) fn cache_slot(&self, cache_slot: u16) -> Option<CachedBitmap<'_>> {
+        self.cache.get(&cache_slot).map(|tile| CachedBitmap {
+            cache_key: tile.cache_key,
+            width: tile.width,
+            height: tile.height,
+            data: &tile.data,
+        })
     }
 
     fn tick(&mut self) -> u64 {
@@ -959,6 +993,7 @@ impl Compositor {
     /// while the surface is already in hand, so a malformed server rectangle can
     /// shrink the update to empty but never reads out of range.
     fn record_dirty(&mut self, surface_id: u16, sx: u16, sy: u16, sw: u16, sh: u16) {
+        debug_assert!(!self.ledger_only, "a ledger records no output");
         let Some(surface) = self.surfaces.get(&surface_id) else {
             return;
         };
@@ -1113,6 +1148,60 @@ fn blit_region(dst: CanvasMut<'_>, x: u16, y: u16, w: u16, h: u16, src: &[u8]) {
             dst.data[dstart..dstart + copy_bytes].copy_from_slice(&src[sstart..sstart + copy_bytes]);
         }
     }
+}
+
+/// Decode an `ALPHACODEC_BITMAP_STREAM` for `dest` into one opacity byte per pixel of `dest`
+/// clipped to a `surface_width` x `surface_height` surface, for a handler that composes.
+///
+/// Returns the clipped destination and its row-major opacity, or `None` when the destination
+/// lies outside the surface. The stream is validated either way. Pixels outside the surface cost
+/// no allocation, as with [`Compositor::apply_alpha`].
+pub(crate) fn decode_alpha_values(
+    stream: &[u8],
+    dest: &ExclusiveRectangle,
+    (surface_width, surface_height): (u16, u16),
+) -> Result<Option<(ExclusiveRectangle, Vec<u8>)>, AlphaDecodeError> {
+    let (x, y) = (dest.left, dest.top);
+    let w = dest.right.saturating_sub(dest.left);
+    let h = dest.bottom.saturating_sub(dest.top);
+    let right = dest.right.min(surface_width);
+    let bottom = dest.bottom.min(surface_height);
+    if !(x < right && y < bottom) {
+        alpha::decode(stream, w, h, |_, _| {})?;
+        return Ok(None);
+    }
+    let (visible_cols, visible_rows) = (usize::from(right - x), usize::from(bottom - y));
+    let mut values = vec![0xFF; visible_cols * visible_rows];
+    let width = usize::from(w);
+    alpha::decode(stream, w, h, |first_pixel, run| {
+        let len = run.len();
+        let (mut pixel, mut offset) = (first_pixel, 0usize);
+        while offset < len {
+            let (row, col) = (pixel / width, pixel % width);
+            // Rows only grow, so once one falls below the surface the rest of the run does too.
+            if visible_rows <= row {
+                break;
+            }
+            let count = (width - col).min(len - offset);
+            for i in 0..count.min(visible_cols.saturating_sub(col)) {
+                values[row * visible_cols + col + i] = match run {
+                    AlphaRun::Values(run_values) => run_values[offset + i],
+                    AlphaRun::Fill { value, .. } => value,
+                };
+            }
+            pixel += count;
+            offset += count;
+        }
+    })?;
+    Ok(Some((
+        ExclusiveRectangle {
+            left: x,
+            top: y,
+            right,
+            bottom,
+        },
+        values,
+    )))
 }
 
 /// Write one alpha run of a `w`-pixel-wide rectangle at `(x, y)` into the alpha bytes of a canvas,
@@ -1568,6 +1657,36 @@ mod tests {
 
         assert!(c.surfaces.is_empty(), "a 1 GiB surface must not be allocated");
         assert_eq!(c.allocated_bytes, 0);
+    }
+
+    /// A ledger admits and refuses surfaces exactly as the compositor does, charging each its
+    /// canvas size, without allocating a canvas, and deleting one returns its charge.
+    #[test]
+    fn a_ledger_admits_surfaces_against_the_budget_without_pixels() {
+        const EDGE: u16 = 4096; // 4096 * 4096 * 4 == 64 MiB
+        let per_surface = usize::from(EDGE) * usize::from(EDGE) * BYTES_PER_PIXEL;
+        let fit = MAX_COMPOSITOR_BYTES / per_surface;
+
+        let mut c = Compositor::ledger_only();
+        c.reset(1920, 1080);
+        for id in 0..u16::try_from(fit).unwrap() {
+            c.create_surface(id, EDGE, EDGE);
+        }
+        assert_eq!(c.surfaces.len(), fit);
+        assert_eq!(c.allocated_bytes, fit * per_surface);
+        assert!(c.surfaces.values().all(|surface| surface.data.is_empty()), "no canvas");
+
+        c.create_surface(u16::try_from(fit).unwrap(), EDGE, EDGE);
+        assert!(!c.has_surface(u16::try_from(fit).unwrap()), "past the budget");
+        c.create_surface(0, EDGE, EDGE);
+        assert_eq!(c.allocated_bytes, fit * per_surface, "re-creation charges once");
+        c.delete_surface(0);
+        assert_eq!(c.allocated_bytes, (fit - 1) * per_surface);
+
+        c.reset_protocol();
+        assert!(c.ledger_only, "a protocol reset keeps the ledger a ledger");
+        c.create_surface(0, MAX_SURFACE_DIM, MAX_SURFACE_DIM);
+        assert!(!c.has_surface(0), "a 1 GiB surface is refused");
     }
 
     /// Surfaces that each fit are still refused once their total would not.

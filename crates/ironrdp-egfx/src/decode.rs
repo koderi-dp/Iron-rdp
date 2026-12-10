@@ -345,6 +345,68 @@ impl core::error::Error for DecoderError {
 /// Result type for decoder operations
 pub type DecoderResult<T> = Result<T, DecoderError>;
 
+/// A decoded picture the decoder keeps outside the graphics pipeline, such as a GPU texture.
+///
+/// The pipeline never looks inside: it passes the picture to the handler untouched, which
+/// downcasts the handle to the type its decoder put there. Only a pipeline in external
+/// composition (`GraphicsPipelineClient::with_external_composition`) can use such a picture;
+/// the built-in compositor drops the update with an error.
+#[non_exhaustive]
+pub struct OpaquePicture {
+    handle: Box<dyn core::any::Any + Send>,
+    width: u32,
+    height: u32,
+}
+
+impl OpaquePicture {
+    /// Wraps `handle`, a picture of `width` x `height` pixels (macroblock-aligned, like the
+    /// pictures of [`DecodedPicture::Yuv420`]).
+    pub fn new(handle: Box<dyn core::any::Any + Send>, width: u32, height: u32) -> Self {
+        Self { handle, width, height }
+    }
+
+    /// Picture width in pixels.
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Picture height in pixels.
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// The handle the decoder supplied.
+    pub fn handle(&self) -> &(dyn core::any::Any + Send) {
+        self.handle.as_ref()
+    }
+
+    /// The handle, if it is a `T`.
+    pub fn downcast_ref<T: core::any::Any>(&self) -> Option<&T> {
+        self.handle.downcast_ref()
+    }
+
+    /// Consumes the picture and returns the handle the decoder supplied.
+    pub fn into_handle(self) -> Box<dyn core::any::Any + Send> {
+        self.handle
+    }
+
+    /// The size of a YUV 4:2:0 picture of these dimensions, which is what an opaque picture
+    /// counts as against the budgets of the graphics pipeline, wherever it lives.
+    fn nominal_bytes(&self) -> usize {
+        let pixels = usize::try_from(u64::from(self.width) * u64::from(self.height)).unwrap_or(usize::MAX);
+        pixels.saturating_add(pixels.div_ceil(2))
+    }
+}
+
+impl fmt::Debug for OpaquePicture {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpaquePicture")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A picture an H.264 decoder produced.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -353,6 +415,9 @@ pub enum DecodedPicture {
     Rgba(DecodedFrame),
     /// YUV 4:2:0 planes, which the graphics pipeline converts with the color transform MS-RDPEGFX specifies.
     Yuv420(Yuv420Frame),
+    /// A picture the decoder keeps elsewhere, such as on the GPU, which only an external
+    /// compositor can use. See [`OpaquePicture`].
+    Opaque(OpaquePicture),
 }
 
 impl DecodedPicture {
@@ -361,6 +426,7 @@ impl DecodedPicture {
         match self {
             Self::Rgba(frame) => frame.width(),
             Self::Yuv420(picture) => u32::from(picture.width()),
+            Self::Opaque(picture) => picture.width(),
         }
     }
 
@@ -369,15 +435,28 @@ impl DecodedPicture {
         match self {
             Self::Rgba(frame) => frame.height(),
             Self::Yuv420(picture) => u32::from(picture.height()),
+            Self::Opaque(picture) => picture.height(),
         }
     }
 
     /// The bytes the picture holds.
+    ///
+    /// An [`OpaquePicture`] holds its pixels elsewhere; it counts as the size of a YUV 4:2:0
+    /// picture of its dimensions, `width * height * 3 / 2` rounded up, so the pipeline's bound
+    /// on pictures held behind an asynchronous decode also bounds the pictures a decoder keeps
+    /// for it.
     pub fn allocated_bytes(&self) -> usize {
         match self {
             Self::Rgba(frame) => frame.data().len(),
             Self::Yuv420(picture) => picture.allocated_bytes(),
+            Self::Opaque(picture) => picture.nominal_bytes(),
         }
+    }
+}
+
+impl From<OpaquePicture> for DecodedPicture {
+    fn from(picture: OpaquePicture) -> Self {
+        Self::Opaque(picture)
     }
 }
 
@@ -502,6 +581,34 @@ pub trait H264Decoder: Send {
     ///
     /// The graphics pipeline only advertises AVC444 for decoders that return `true`.
     fn supports_yuv420(&self) -> bool {
+        false
+    }
+
+    /// Decodes H.264 NAL units like [`H264Decoder::decode`] into whatever picture the decoder
+    /// produces natively, including a [`DecodedPicture::Opaque`] one that stays on the GPU.
+    ///
+    /// A graphics pipeline in external composition calls this, for AVC420 and for each AVC444
+    /// view, instead of [`H264Decoder::decode_yuv420_into`] or [`H264Decoder::submit`], when
+    /// [`H264Decoder::supports_opaque_pictures`] is `true`. The built-in compositor never calls
+    /// it. Like [`H264Decoder::decode_yuv420`], it decodes synchronously, and the returned
+    /// picture must be the one `data` carries, not an earlier one held back.
+    ///
+    /// The default returns [`H264Decoder::decode_yuv420`]'s planes when
+    /// [`H264Decoder::supports_yuv420`], and [`H264Decoder::decode`]'s RGBA otherwise.
+    fn decode_picture(&mut self, data: &[u8]) -> DecoderResult<DecodedPicture> {
+        if self.supports_yuv420() {
+            self.decode_yuv420(data).map(DecodedPicture::Yuv420)
+        } else {
+            self.decode(data).map(DecodedPicture::Rgba)
+        }
+    }
+
+    /// Whether the graphics pipeline should decode with [`H264Decoder::decode_picture`] when it
+    /// composes externally, because this decoder returns [`DecodedPicture::Opaque`] pictures.
+    ///
+    /// Such a pipeline also advertises AVC444 for a decoder returning `true`, even without
+    /// [`H264Decoder::supports_yuv420`]. The built-in compositor ignores this.
+    fn supports_opaque_pictures(&self) -> bool {
         false
     }
 
