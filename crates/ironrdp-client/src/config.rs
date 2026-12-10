@@ -28,6 +28,49 @@ pub use ironrdp_egfx::pdu::{
     CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags, CapabilitiesV104Flags,
     CapabilitiesV107Flags, CapabilitySet,
 };
+
+/// What a graphics pipeline handler, as supplied with [`ConfigBuilder::with_graphics_handler`],
+/// implements and receives.
+pub use ironrdp_egfx::avc444::{Avc444Layout, Yuv444Frame};
+pub use ironrdp_egfx::cache::CachedBitmap;
+pub use ironrdp_egfx::client::{
+    AlphaUpdate, Avc420Update, Avc444Update, BitmapUpdate, GraphicsPipelineHandler, H264View, Surface,
+    default_capabilities,
+};
+pub use ironrdp_egfx::decode::{DecodedFrame, DecodedPicture, OpaquePicture, Yuv420Frame};
+pub use ironrdp_egfx::pdu::{
+    CacheImportReplyPdu, CacheToSurfacePdu, Codec1Type, Codec2Type, Color, DeleteEncodingContextPdu, Encoding,
+    EvictCacheEntryPdu, GfxPdu, MapSurfaceToScaledOutputPdu, MapSurfaceToScaledWindowPdu, MapSurfaceToWindowPdu,
+    PixelFormat, Point, QuantQuality, ResetGraphicsPdu, SolidFillPdu, SurfaceToCachePdu, SurfaceToSurfacePdu,
+    Timestamp, WireToSurface2Pdu,
+};
+pub use ironrdp_pdu::gcc::{Monitor, MonitorFlags};
+pub use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle};
+
+/// Creates the graphics pipeline handler of each connection, for
+/// [`ConfigBuilder::with_graphics_handler`].
+///
+/// The graphics pipeline is created anew for every connection, a reconnect included, and each
+/// gets a fresh handler from this factory.
+#[derive(Clone)]
+pub struct GraphicsHandlerFactory(Arc<dyn Fn() -> Box<dyn GraphicsPipelineHandler> + Send + Sync>);
+
+impl GraphicsHandlerFactory {
+    pub fn new(factory: impl Fn() -> Box<dyn GraphicsPipelineHandler> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(factory))
+    }
+
+    /// Creates a handler.
+    pub fn create(&self) -> Box<dyn GraphicsPipelineHandler> {
+        (self.0)()
+    }
+}
+
+impl fmt::Debug for GraphicsHandlerFactory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("GraphicsHandlerFactory")
+    }
+}
 // ── Extension registry ────────────────────────────────────────────────────────
 
 /// Called with every TCP stream a direct connection opens, right after it connects.
@@ -602,6 +645,20 @@ pub struct ChannelConfig {
     ///
     /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
     pub egfx_capabilities: Option<Vec<CapabilitySet>>,
+    /// Handler that composes the graphics pipeline's surfaces itself, or `None` (the default)
+    /// for the built-in compositor, which paints into the session's framebuffer.
+    ///
+    /// With a handler, the graphics pipeline runs in external composition
+    /// ([`ironrdp_egfx::client::GraphicsPipelineClient::with_external_composition`]): it keeps
+    /// no pixels and hands every command to the handler, so the framebuffer no longer receives
+    /// the pipeline's pixels and `RdpOutputEvent::DesktopUpdate` carries none of them. Bitmap
+    /// updates outside the graphics pipeline still reach the framebuffer. The persistent cache
+    /// ([`Self::egfx_persistent_cache`]) is then not used.
+    ///
+    /// [`Self::egfx_capabilities`], when set, takes precedence over the handler's
+    /// [`GraphicsPipelineHandler::capabilities`]; when `None`, the handler's sets are advertised
+    /// (the default ones unless it overrides that method).
+    pub graphics_handler: Option<GraphicsHandlerFactory>,
 }
 
 impl Default for ChannelConfig {
@@ -656,6 +713,7 @@ impl Default for ChannelConfig {
             h264_decoder: crate::h264::H264DecoderFactory::platform_default(),
             egfx_persistent_cache: None,
             egfx_capabilities: None,
+            graphics_handler: None,
         }
     }
 }
@@ -1807,6 +1865,18 @@ impl ConfigBuilder {
     #[must_use]
     pub fn with_graphics_capabilities(mut self, capabilities: Option<Vec<CapabilitySet>>) -> Self {
         self.channels.egfx_capabilities = capabilities;
+        self
+    }
+
+    /// Let a handler from `factory` compose the graphics pipeline's surfaces, or the built-in
+    /// compositor with `None` (the default).
+    ///
+    /// Each connection, a reconnect included, gets a fresh handler. See
+    /// [`ChannelConfig::graphics_handler`] for what changes and how it combines with
+    /// [`Self::with_graphics_capabilities`].
+    #[must_use]
+    pub fn with_graphics_handler(mut self, factory: Option<GraphicsHandlerFactory>) -> Self {
+        self.channels.graphics_handler = factory;
         self
     }
 

@@ -8,7 +8,7 @@ use core::fmt;
 use core::time::Duration;
 use std::sync::{Arc, mpsc};
 
-use ironrdp_egfx::decode::{DecodedFrame, DecoderError, DecoderResult, H264Decoder, Yuv420Frame};
+use ironrdp_egfx::decode::{DecodedFrame, DecodedPicture, DecoderError, DecoderResult, H264Decoder, Yuv420Frame};
 #[cfg(windows)]
 pub use ironrdp_egfx_native::{HardwareDecode, MediaFoundationOptions};
 use tracing::warn;
@@ -136,6 +136,14 @@ impl H264Decoder for BackgroundDecoder {
 
     fn supports_yuv420(&self) -> bool {
         matches!(&self.state, BackgroundState::Ready(decoder) if decoder.supports_yuv420())
+    }
+
+    fn decode_picture(&mut self, data: &[u8]) -> DecoderResult<DecodedPicture> {
+        self.ready()?.decode_picture(data)
+    }
+
+    fn supports_opaque_pictures(&self) -> bool {
+        matches!(&self.state, BackgroundState::Ready(decoder) if decoder.supports_opaque_pictures())
     }
 
     fn wait_until_ready(&mut self) -> bool {

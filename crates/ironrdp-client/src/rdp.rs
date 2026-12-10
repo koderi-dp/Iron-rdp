@@ -2625,6 +2625,38 @@ impl GraphicsPipelineHandler for EgfxHandler {
     }
 }
 
+/// The graphics pipeline of one connection: composing with the embedder's handler
+/// ([`crate::config::ChannelConfig::graphics_handler`]), a fresh one from its factory, or with the
+/// built-in compositor.
+fn graphics_pipeline(
+    channels: &crate::config::ChannelConfig,
+    h264_decoders: Option<&crate::h264::H264DecoderFactory>,
+) -> GraphicsPipelineClient {
+    let h264_decoder = h264_decoders.map(crate::h264::H264DecoderFactory::create_in_background);
+    let mut egfx = match &channels.graphics_handler {
+        Some(handlers) => {
+            let egfx = GraphicsPipelineClient::new(handlers.create(), h264_decoder).with_external_composition();
+            // The configured sets take precedence over the handler's own.
+            match channels.egfx_capabilities.clone() {
+                Some(capabilities) => egfx.with_advertised_capabilities(capabilities),
+                None => egfx,
+            }
+        }
+        None => GraphicsPipelineClient::new(Box::new(EgfxHandler::new(channels)), h264_decoder),
+    };
+    if let Some(decoders) = h264_decoders.cloned() {
+        egfx = egfx.with_h264_decoder_factory(Box::new(move || decoders.create()));
+    }
+    match &channels.egfx_persistent_cache {
+        // External composition does not use the persistent cache.
+        Some(path) if channels.graphics_handler.is_none() => {
+            debug!(path = %path.display(), "Using a persistent graphics cache");
+            egfx.with_persistent_cache(Box::new(crate::egfx_cache::FilePersistentCache::new(path)))
+        }
+        _ => egfx,
+    }
+}
+
 /// Build a fully wired [`ironrdp_connector::ClientConnector`] with all feature-gated channels attached.
 ///
 /// This helper is used by all transport paths.
@@ -2676,7 +2708,6 @@ fn build_connector(
         .h264_decoder
         .as_ref()
         .filter(|_| config.connector.support_dyn_vc_gfx_protocol);
-    let h264_decoder = h264_decoders.map(crate::h264::H264DecoderFactory::create_in_background);
 
     let mut drdynvc = ironrdp_dvc::DrdynvcClient::new()
         .with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())))
@@ -2686,19 +2717,7 @@ fn build_connector(
             CsReadyFlags::ENABLE_MULTIPEN_INJECTION,
             RdpInputProtocolVersion::V300,
         ))
-        .with_dynamic_channel({
-            let mut egfx = GraphicsPipelineClient::new(Box::new(EgfxHandler::new(&config.channels)), h264_decoder);
-            if let Some(decoders) = h264_decoders.cloned() {
-                egfx = egfx.with_h264_decoder_factory(Box::new(move || decoders.create()));
-            }
-            match &config.channels.egfx_persistent_cache {
-                Some(path) => {
-                    debug!(path = %path.display(), "Using a persistent graphics cache");
-                    egfx.with_persistent_cache(Box::new(crate::egfx_cache::FilePersistentCache::new(path)))
-                }
-                None => egfx,
-            }
-        });
+        .with_dynamic_channel(graphics_pipeline(&config.channels, h264_decoders));
 
     if config.channels.mouse_cursor {
         drdynvc = drdynvc.with_dynamic_channel(ironrdp_rdpemsc::MouseCursorClient::new());
@@ -8735,6 +8754,8 @@ mod tests {
 
 #[cfg(test)]
 mod graphics_capabilities_tests {
+    use std::sync::{Arc, Mutex};
+
     use ironrdp_core::{Decode as _, ReadCursor, encode_vec};
     use ironrdp_dvc::{DvcMessage, DvcProcessor as _};
     use ironrdp_egfx::decode::{DecodedFrame, DecoderResult, H264Decoder};
@@ -8818,6 +8839,115 @@ mod graphics_capabilities_tests {
         assert_eq!(
             advertised(&channels, Some(Box::new(YuvDecoder))),
             ironrdp_egfx::client::default_capabilities()
+        );
+    }
+
+    /// Handler that logs, by the number its factory gave it, each time the pipeline asks it for
+    /// capability sets, and advertises `capabilities` when set.
+    struct NumberedHandler {
+        number: usize,
+        asked: Arc<Mutex<Vec<usize>>>,
+        capabilities: Option<Vec<CapabilitySet>>,
+    }
+
+    impl GraphicsPipelineHandler for NumberedHandler {
+        fn capabilities(&self) -> Vec<CapabilitySet> {
+            self.asked.lock().expect("log").push(self.number);
+            self.capabilities
+                .clone()
+                .unwrap_or_else(ironrdp_egfx::client::default_capabilities)
+        }
+    }
+
+    fn numbered_handlers(
+        capabilities: Option<Vec<CapabilitySet>>,
+    ) -> (crate::config::GraphicsHandlerFactory, Arc<Mutex<Vec<usize>>>) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let created = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let log = Arc::clone(&asked);
+        let factory = crate::config::GraphicsHandlerFactory::new(move || {
+            let number = created.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+            Box::new(NumberedHandler {
+                number,
+                asked: Arc::clone(&log),
+                capabilities: capabilities.clone(),
+            })
+        });
+        (factory, asked)
+    }
+
+    fn advertised_by(client: &mut GraphicsPipelineClient) -> Vec<CapabilitySet> {
+        let messages: Vec<DvcMessage> = client.start(1).expect("start the graphics channel");
+        let encoded = encode_vec(messages[0].as_ref()).expect("encode the advertise PDU");
+        match GfxPdu::decode(&mut ReadCursor::new(&encoded)).expect("decode the advertise PDU") {
+            GfxPdu::CapabilitiesAdvertise(pdu) => pdu
+                .0
+                .iter()
+                .map(|raw| raw.parsed().expect("valid").expect("known"))
+                .collect(),
+            other => panic!("expected CapabilitiesAdvertise, got {other:?}"),
+        }
+    }
+
+    fn yuv_decoders() -> crate::h264::H264DecoderFactory {
+        crate::h264::H264DecoderFactory::new(|| Some(Box::new(YuvDecoder)))
+    }
+
+    #[test]
+    fn a_supplied_handler_composes_and_each_connection_gets_a_fresh_one() {
+        let (factory, asked) = numbered_handlers(None);
+        let mut channels = channels_with(None);
+        channels.graphics_handler = Some(factory);
+
+        let mut first = graphics_pipeline(&channels, None);
+        assert!(first.composes_externally());
+        let _ = advertised_by(&mut first);
+        assert_eq!(
+            *asked.lock().unwrap(),
+            vec![1],
+            "the pipeline calls the factory's handler"
+        );
+
+        // A reconnect builds the pipeline again.
+        let mut second = graphics_pipeline(&channels, None);
+        let _ = advertised_by(&mut second);
+        assert_eq!(
+            *asked.lock().unwrap(),
+            vec![1, 2],
+            "the second connection has its own handler"
+        );
+    }
+
+    #[test]
+    fn without_a_supplied_handler_the_builtin_compositor_composes() {
+        let channels = channels_with(None);
+        assert!(channels.graphics_handler.is_none());
+        assert!(!graphics_pipeline(&channels, None).composes_externally());
+    }
+
+    #[test]
+    fn a_supplied_handler_advertises_its_own_capabilities_unless_configured() {
+        let own = vec![CapabilitySet::V8 {
+            flags: CapabilitiesV8Flags::empty(),
+        }];
+        let (factory, asked) = numbered_handlers(Some(own.clone()));
+
+        let mut channels = channels_with(None);
+        channels.graphics_handler = Some(factory.clone());
+        let decoders = yuv_decoders();
+        assert_eq!(advertised_by(&mut graphics_pipeline(&channels, Some(&decoders))), own);
+
+        // Configured sets take precedence over the handler's.
+        let mut channels = channels_with(Some(supplied_sets()));
+        channels.graphics_handler = Some(factory);
+        assert_eq!(
+            advertised_by(&mut graphics_pipeline(&channels, Some(&decoders))),
+            supplied_sets()
+        );
+        assert_eq!(
+            *asked.lock().unwrap(),
+            vec![1],
+            "the configured sets did not ask the handler"
         );
     }
 
