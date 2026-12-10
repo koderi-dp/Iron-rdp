@@ -617,6 +617,89 @@ fn client_advertises_avc444_with_a_yuv_decoder() {
     );
 }
 
+/// Handler advertising the sets mstsc 10.0.26100 advertises with H.264 on, where
+/// `AVC_THIN_CLIENT` (0x40) is what makes a Windows host send AVC444.
+struct ThinClientHandler;
+
+impl ThinClientHandler {
+    fn sets() -> Vec<CapabilitySet> {
+        let thin = CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::AVC_THIN_CLIENT;
+        vec![
+            CapabilitySet::V10_6 { flags: thin },
+            CapabilitySet::V10_5 { flags: thin },
+            CapabilitySet::V10_4 { flags: thin },
+            CapabilitySet::V10_3 {
+                flags: CapabilitiesV103Flags::AVC_THIN_CLIENT,
+            },
+            CapabilitySet::V10_2 {
+                flags: CapabilitiesV10Flags::SMALL_CACHE,
+            },
+            CapabilitySet::V10 {
+                flags: CapabilitiesV10Flags::SMALL_CACHE,
+            },
+            CapabilitySet::V8_1 {
+                flags: CapabilitiesV81Flags::SMALL_CACHE,
+            },
+            CapabilitySet::V8 {
+                flags: CapabilitiesV8Flags::SMALL_CACHE,
+            },
+        ]
+    }
+}
+
+impl GraphicsPipelineHandler for ThinClientHandler {
+    fn capabilities(&self) -> Vec<CapabilitySet> {
+        Self::sets()
+    }
+}
+
+fn advertised_sets(messages: &[ironrdp_dvc::DvcMessage]) -> Vec<CapabilitySet> {
+    assert_eq!(messages.len(), 1);
+    decode_caps_from_message(&messages[0])
+        .0
+        .iter()
+        .map(|raw| raw.parsed().expect("valid set").expect("known version"))
+        .collect()
+}
+
+// oracle: mutant start reordering, rewriting or dropping the handler's sets with a YUV decoder
+#[test]
+fn client_advertises_the_handler_sets_in_order_with_a_yuv_decoder() {
+    struct YuvDecoder;
+    impl H264Decoder for YuvDecoder {
+        fn decode(&mut self, _data: &[u8]) -> DecoderResult<DecodedFrame> {
+            Ok(DecodedFrame::new(vec![0; 16 * 16 * 4], 16, 16))
+        }
+
+        fn supports_yuv420(&self) -> bool {
+            true
+        }
+    }
+
+    let mut client = GraphicsPipelineClient::new(Box::new(ThinClientHandler), Some(Box::new(YuvDecoder)));
+    let messages = client.start(0).expect("start should succeed");
+    assert_eq!(advertised_sets(&messages), ThinClientHandler::sets());
+}
+
+// oracle: spec MS-RDPEGFX §2.2.3 (version 10.3 and later sets): AVC_THIN_CLIENT does not
+// disable AVC, so those sets still need a decoder
+#[test]
+fn client_drops_thin_client_sets_without_decoder() {
+    let mut client = GraphicsPipelineClient::new(Box::new(ThinClientHandler), None);
+    let messages = client.start(0).expect("start should succeed");
+    assert_eq!(
+        advertised_sets(&messages),
+        [
+            CapabilitySet::V8_1 {
+                flags: CapabilitiesV81Flags::SMALL_CACHE,
+            },
+            CapabilitySet::V8 {
+                flags: CapabilitiesV8Flags::SMALL_CACHE,
+            },
+        ]
+    );
+}
+
 // oracle: spec MS-RDPEGFX §2.2.3.3
 #[test]
 fn client_advertises_no_avc_when_the_decoder_never_becomes_ready() {

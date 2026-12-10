@@ -259,6 +259,44 @@ pub struct BitmapUpdate {
 // Handler Trait
 // ============================================================================
 
+/// The capability sets [`GraphicsPipelineHandler::capabilities`] advertises by default
+///
+/// Every version from 10.7 down to 10 with AVC444, then V8.1 (AVC420) and V8 (no AVC) as
+/// fallback, all with a small cache, most capable first. Lets a handler that overrides
+/// `capabilities` fall back to these sets.
+pub fn default_capabilities() -> Vec<CapabilitySet> {
+    vec![
+        CapabilitySet::V10_7 {
+            flags: CapabilitiesV107Flags::SMALL_CACHE,
+        },
+        CapabilitySet::V10_6 {
+            flags: CapabilitiesV104Flags::SMALL_CACHE,
+        },
+        CapabilitySet::V10_5 {
+            flags: CapabilitiesV104Flags::SMALL_CACHE,
+        },
+        CapabilitySet::V10_4 {
+            flags: CapabilitiesV104Flags::SMALL_CACHE,
+        },
+        CapabilitySet::V10_3 {
+            flags: CapabilitiesV103Flags::empty(),
+        },
+        CapabilitySet::V10_2 {
+            flags: CapabilitiesV10Flags::SMALL_CACHE,
+        },
+        CapabilitySet::V10_1,
+        CapabilitySet::V10 {
+            flags: CapabilitiesV10Flags::SMALL_CACHE,
+        },
+        CapabilitySet::V8_1 {
+            flags: CapabilitiesV81Flags::AVC420_ENABLED | CapabilitiesV81Flags::SMALL_CACHE,
+        },
+        CapabilitySet::V8 {
+            flags: CapabilitiesV8Flags::SMALL_CACHE,
+        },
+    ]
+}
+
 /// Handler trait for client-side EGFX events
 ///
 /// Implement this trait to receive decoded bitmap data and surface
@@ -269,8 +307,8 @@ pub struct BitmapUpdate {
 pub trait GraphicsPipelineHandler: Send {
     /// Returns the capability sets to advertise to the server
     ///
-    /// The default advertises every version from 10.7 down to 10 with AVC444, then V8.1
-    /// (AVC420) and V8 (no AVC) as fallback, all with a small cache.
+    /// The default advertises [`default_capabilities`]: every version from 10.7 down to 10
+    /// with AVC444, then V8.1 (AVC420) and V8 (no AVC) as fallback, all with a small cache.
     ///
     /// Sets the [`GraphicsPipelineClient`] cannot honor are filtered out at
     /// advertisement time: without an H.264 decoder, every set that implies AVC; with
@@ -281,36 +319,7 @@ pub trait GraphicsPipelineHandler: Send {
     ///
     /// [capability negotiation]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/31c6e2b1-335b-4a75-9454-bb2309958c21
     fn capabilities(&self) -> Vec<CapabilitySet> {
-        vec![
-            CapabilitySet::V10_7 {
-                flags: CapabilitiesV107Flags::SMALL_CACHE,
-            },
-            CapabilitySet::V10_6 {
-                flags: CapabilitiesV104Flags::SMALL_CACHE,
-            },
-            CapabilitySet::V10_5 {
-                flags: CapabilitiesV104Flags::SMALL_CACHE,
-            },
-            CapabilitySet::V10_4 {
-                flags: CapabilitiesV104Flags::SMALL_CACHE,
-            },
-            CapabilitySet::V10_3 {
-                flags: CapabilitiesV103Flags::empty(),
-            },
-            CapabilitySet::V10_2 {
-                flags: CapabilitiesV10Flags::SMALL_CACHE,
-            },
-            CapabilitySet::V10_1,
-            CapabilitySet::V10 {
-                flags: CapabilitiesV10Flags::SMALL_CACHE,
-            },
-            CapabilitySet::V8_1 {
-                flags: CapabilitiesV81Flags::AVC420_ENABLED | CapabilitiesV81Flags::SMALL_CACHE,
-            },
-            CapabilitySet::V8 {
-                flags: CapabilitiesV8Flags::SMALL_CACHE,
-            },
-        ]
+        default_capabilities()
     }
 
     /// Called when the server confirms negotiated capabilities
@@ -3148,6 +3157,12 @@ mod tests {
         let caps = TestHandler.capabilities();
         assert!(matches!(caps.first(), Some(CapabilitySet::V10_7 { .. })));
         assert!(CodecCapabilities::from_capability_set(&caps[0]).avc444);
+    }
+
+    /// An embedder overriding `capabilities` can fall back to the trait's own sets.
+    #[test]
+    fn trait_default_capabilities_are_the_public_default() {
+        assert_eq!(TestHandler.capabilities(), default_capabilities());
     }
 
     /// AVC420 must stay advertised: it is the H.264 flavour a decoder without YUV

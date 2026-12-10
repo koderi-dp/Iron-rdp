@@ -2598,6 +2598,33 @@ impl ironrdp_dvc::DvcChannelListener for DvcPipeProxyListener {
     }
 }
 
+/// Graphics pipeline handler of this client.
+///
+/// The client-side compositor (ironrdp-egfx) holds the surface pixel state and the session
+/// drains it into the framebuffer, so the per-command notification callbacks are unused here.
+/// The handler only chooses the capability sets to advertise:
+/// [`ChannelConfig::egfx_capabilities`](crate::config::ChannelConfig::egfx_capabilities), or
+/// the default ones.
+struct EgfxHandler {
+    capabilities: Option<Vec<ironrdp_egfx::pdu::CapabilitySet>>,
+}
+
+impl EgfxHandler {
+    fn new(channels: &crate::config::ChannelConfig) -> Self {
+        Self {
+            capabilities: channels.egfx_capabilities.clone(),
+        }
+    }
+}
+
+impl GraphicsPipelineHandler for EgfxHandler {
+    fn capabilities(&self) -> Vec<ironrdp_egfx::pdu::CapabilitySet> {
+        self.capabilities
+            .clone()
+            .unwrap_or_else(ironrdp_egfx::client::default_capabilities)
+    }
+}
+
 /// Build a fully wired [`ironrdp_connector::ClientConnector`] with all feature-gated channels attached.
 ///
 /// This helper is used by all transport paths.
@@ -2640,16 +2667,10 @@ fn build_connector(
     #[cfg(not(any(feature = "usb", feature = "pnp")))]
     let _ = pnp_allowed;
 
-    // The client-side compositor (ironrdp-egfx) holds the surface pixel state and
-    // the session drains it into the framebuffer, so the graphics pipeline's
-    // per-command notification callbacks are unused here. The graphics pipeline
-    // advertises the AVC capability sets only when the H.264 decoder starts, and AVC444
-    // only when it returns YUV planes. The decoder starts during the connection sequence
-    // and is awaited when the graphics channel opens, so a slow start does not delay
-    // connecting.
-    struct EgfxHandler;
-    impl GraphicsPipelineHandler for EgfxHandler {}
-
+    // The graphics pipeline advertises the AVC capability sets only when the H.264 decoder
+    // starts, and AVC444 only when it returns YUV planes. The decoder starts during the
+    // connection sequence and is awaited when the graphics channel opens, so a slow start
+    // does not delay connecting.
     let h264_decoders = config
         .channels
         .h264_decoder
@@ -2666,7 +2687,7 @@ fn build_connector(
             RdpInputProtocolVersion::V300,
         ))
         .with_dynamic_channel({
-            let mut egfx = GraphicsPipelineClient::new(Box::new(EgfxHandler), h264_decoder);
+            let mut egfx = GraphicsPipelineClient::new(Box::new(EgfxHandler::new(&config.channels)), h264_decoder);
             if let Some(decoders) = h264_decoders.cloned() {
                 egfx = egfx.with_h264_decoder_factory(Box::new(move || decoders.create()));
             }
@@ -8709,5 +8730,110 @@ mod tests {
 
         assert_eq!(connector.config.audio_playback_mode(), AudioPlaybackMode::Client);
         assert!(has_rdpsnd);
+    }
+}
+
+#[cfg(test)]
+mod graphics_capabilities_tests {
+    use ironrdp_core::{Decode as _, ReadCursor, encode_vec};
+    use ironrdp_dvc::{DvcMessage, DvcProcessor as _};
+    use ironrdp_egfx::decode::{DecodedFrame, DecoderResult, H264Decoder};
+    use ironrdp_egfx::pdu::GfxPdu;
+
+    use super::*;
+    use crate::config::{
+        CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags, CapabilitiesV104Flags,
+        CapabilitySet, ChannelConfig,
+    };
+
+    /// Decoder that returns the YUV planes AVC444 needs, so the start-time filter keeps every set.
+    struct YuvDecoder;
+
+    impl H264Decoder for YuvDecoder {
+        fn decode(&mut self, _data: &[u8]) -> DecoderResult<DecodedFrame> {
+            Ok(DecodedFrame::new(vec![0; 16 * 16 * 4], 16, 16))
+        }
+
+        fn supports_yuv420(&self) -> bool {
+            true
+        }
+    }
+
+    fn supplied_sets() -> Vec<CapabilitySet> {
+        vec![
+            CapabilitySet::V10_6 {
+                flags: CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::AVC_THIN_CLIENT,
+            },
+            CapabilitySet::V10_3 {
+                flags: CapabilitiesV103Flags::AVC_THIN_CLIENT,
+            },
+            CapabilitySet::V10 {
+                flags: CapabilitiesV10Flags::SMALL_CACHE,
+            },
+            CapabilitySet::V8_1 {
+                flags: CapabilitiesV81Flags::SMALL_CACHE,
+            },
+            CapabilitySet::V8 {
+                flags: CapabilitiesV8Flags::SMALL_CACHE,
+            },
+        ]
+    }
+
+    fn channels_with(capabilities: Option<Vec<CapabilitySet>>) -> ChannelConfig {
+        ChannelConfig {
+            egfx_capabilities: capabilities,
+            ..ChannelConfig::default()
+        }
+    }
+
+    fn advertised(channels: &ChannelConfig, decoder: Option<Box<dyn H264Decoder>>) -> Vec<CapabilitySet> {
+        let mut client = GraphicsPipelineClient::new(Box::new(EgfxHandler::new(channels)), decoder);
+        let messages: Vec<DvcMessage> = client.start(1).expect("start the graphics channel");
+        assert_eq!(messages.len(), 1);
+        let encoded = encode_vec(messages[0].as_ref()).expect("encode the advertise PDU");
+        match GfxPdu::decode(&mut ReadCursor::new(&encoded)).expect("decode the advertise PDU") {
+            GfxPdu::CapabilitiesAdvertise(pdu) => pdu
+                .0
+                .iter()
+                .map(|raw| {
+                    raw.parsed()
+                        .expect("a valid capability set")
+                        .expect("a known capability version")
+                })
+                .collect(),
+            other => panic!("expected CapabilitiesAdvertise, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn supplied_graphics_capabilities_are_advertised_in_order() {
+        let channels = channels_with(Some(supplied_sets()));
+        assert_eq!(advertised(&channels, Some(Box::new(YuvDecoder))), supplied_sets());
+    }
+
+    #[test]
+    fn without_supplied_capabilities_the_default_sets_are_advertised() {
+        let channels = channels_with(None);
+        assert_eq!(channels.egfx_capabilities, None);
+        assert_eq!(
+            advertised(&channels, Some(Box::new(YuvDecoder))),
+            ironrdp_egfx::client::default_capabilities()
+        );
+    }
+
+    #[test]
+    fn supplied_avc_capabilities_are_dropped_without_a_decoder() {
+        let channels = channels_with(Some(supplied_sets()));
+        assert_eq!(
+            advertised(&channels, None),
+            vec![
+                CapabilitySet::V8_1 {
+                    flags: CapabilitiesV81Flags::SMALL_CACHE,
+                },
+                CapabilitySet::V8 {
+                    flags: CapabilitiesV8Flags::SMALL_CACHE,
+                },
+            ]
+        );
     }
 }

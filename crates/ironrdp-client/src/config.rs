@@ -21,6 +21,13 @@ pub use ironrdp_cfg::DriveRedirection;
 pub use ironrdp_rdpeudp::pdu::UdpVersion;
 #[cfg(feature = "vmconnect")]
 pub use ironrdp_vmconnect::Mode as VmConnectMode;
+
+/// Graphics pipeline capability sets and their flags, as supplied with
+/// [`ConfigBuilder::with_graphics_capabilities`].
+pub use ironrdp_egfx::pdu::{
+    CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags, CapabilitiesV104Flags,
+    CapabilitiesV107Flags, CapabilitySet,
+};
 // ── Extension registry ────────────────────────────────────────────────────────
 
 /// Called with every TCP stream a direct connection opens, right after it connects.
@@ -586,6 +593,15 @@ pub struct ChannelConfig {
     ///
     /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
     pub egfx_persistent_cache: Option<PathBuf>,
+    /// Capability sets the graphics pipeline advertises ([MS-RDPEGFX] 2.2.2.18), in the order
+    /// given, or `None` (the default) for [`ironrdp_egfx::client::default_capabilities`].
+    ///
+    /// The sets this client cannot honor are dropped before they are sent, as with the default:
+    /// without a working H.264 decoder every set that implies AVC, and without YUV support every
+    /// set that implies AVC444.
+    ///
+    /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
+    pub egfx_capabilities: Option<Vec<CapabilitySet>>,
 }
 
 impl Default for ChannelConfig {
@@ -639,6 +655,7 @@ impl Default for ChannelConfig {
             pnp: None,
             h264_decoder: crate::h264::H264DecoderFactory::platform_default(),
             egfx_persistent_cache: None,
+            egfx_capabilities: None,
         }
     }
 }
@@ -1778,6 +1795,18 @@ impl ConfigBuilder {
     #[must_use]
     pub fn with_egfx_persistent_cache(mut self, path: Option<PathBuf>) -> Self {
         self.channels.egfx_persistent_cache = path;
+        self
+    }
+
+    /// Advertise these graphics pipeline capability sets instead of the default ones, or the
+    /// default ones with `None` (the default).
+    ///
+    /// For example, a Windows host sends H.264 only to a client that sets `AVC_THIN_CLIENT` in
+    /// its version 10.3 and later sets, which the default sets do not. See
+    /// [`ChannelConfig::egfx_capabilities`].
+    #[must_use]
+    pub fn with_graphics_capabilities(mut self, capabilities: Option<Vec<CapabilitySet>>) -> Self {
+        self.channels.egfx_capabilities = capabilities;
         self
     }
 
@@ -3653,7 +3682,7 @@ mod tests {
     use ironrdp_cfg::PropertySetExt as _;
     use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
 
-    use super::{ConfigBuilder, Destination};
+    use super::{CapabilitiesV8Flags, CapabilitiesV103Flags, CapabilitySet, ConfigBuilder, Destination};
     #[cfg(feature = "gateway")]
     use super::{MissingField, Transport, TransportKind};
 
@@ -4128,6 +4157,22 @@ mod tests {
         let execute = config.rail_initial_execute.expect("initial Execute PDU");
         assert_eq!(execute.executable, "notepad.exe");
         assert_eq!(execute.working_directory, "C:\\Temp");
+    }
+
+    #[test]
+    fn graphics_capabilities_default_to_none_and_are_kept_as_supplied() {
+        assert_eq!(ConfigBuilder::new().channels.egfx_capabilities, None);
+
+        let supplied = vec![
+            CapabilitySet::V10_3 {
+                flags: CapabilitiesV103Flags::AVC_THIN_CLIENT,
+            },
+            CapabilitySet::V8 {
+                flags: CapabilitiesV8Flags::SMALL_CACHE,
+            },
+        ];
+        let builder = ConfigBuilder::new().with_graphics_capabilities(Some(supplied.clone()));
+        assert_eq!(builder.channels.egfx_capabilities, Some(supplied));
     }
 
     #[cfg(feature = "webauthn")]
