@@ -249,6 +249,13 @@ impl Transform {
         unsafe { transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0) }?;
         // SAFETY: as above.
         unsafe { transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0) }?;
+        // No D3D device manager is given to the transform, so it decodes on the CPU.
+        debug!(
+            hardware = false,
+            width = output.width,
+            height = output.height,
+            "Media Foundation H.264 decoder created"
+        );
         Ok(Self {
             transform,
             output,

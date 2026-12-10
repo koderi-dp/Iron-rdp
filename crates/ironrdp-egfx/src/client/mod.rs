@@ -73,8 +73,10 @@ use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle};
 use ironrdp_pdu::{PduResult, decode_cursor, decode_err, pdu_other_err};
 use tracing::{debug, trace, warn};
 
+mod frame_stats;
 mod held;
 
+use self::frame_stats::{CommandKind, FrameStats, Stopwatch, micros};
 pub use self::held::DecodeTimeouts;
 use self::held::{DecoderKey, Held, HeldPicture, HeldQueue};
 use crate::CHANNEL_NAME;
@@ -516,6 +518,12 @@ pub struct GraphicsPipelineClient {
     /// A held command is being applied, so an AVC420 picture it submits is held ahead of the others.
     releasing: bool,
     decode_timeouts: DecodeTimeouts,
+
+    /// What the frame being processed has cost so far, reset at `StartFrame`.
+    frame_stats: FrameStats,
+    /// The record of the last frame `EndFrame` finished, kept for the tests.
+    #[cfg(test)]
+    last_frame_stats: Option<FrameStats>,
 }
 
 impl GraphicsPipelineClient {
@@ -557,6 +565,9 @@ impl GraphicsPipelineClient {
             held: HeldQueue::default(),
             releasing: false,
             decode_timeouts: DecodeTimeouts::default(),
+            frame_stats: FrameStats::default(),
+            #[cfg(test)]
+            last_frame_stats: None,
         }
     }
 
@@ -675,6 +686,7 @@ impl GraphicsPipelineClient {
         self.progressive_decoder = ProgressiveDecoder::new();
         self.end_h264_streams();
         self.current_frame_id = None;
+        self.frame_stats = FrameStats::default();
         // Windows restarts its sent-frame count and rejects ACK counts greater than that value.
         self.total_frames_decoded = 0;
     }
@@ -701,6 +713,12 @@ impl GraphicsPipelineClient {
     #[must_use]
     pub fn dropped_updates(&self) -> u64 {
         self.dropped_updates
+    }
+
+    /// What the last frame `EndFrame` finished cost, as its `Frame done` debug line reports it.
+    #[cfg(test)]
+    pub(crate) fn last_frame_stats(&self) -> Option<&FrameStats> {
+        self.last_frame_stats.as_ref()
     }
 
     /// Take the output-buffer regions that changed in completed frames.
@@ -816,8 +834,12 @@ impl GraphicsPipelineClient {
     /// With `now`, a late picture's decoder is flushed, and a picture later still is given up.
     fn release_held(&mut self, now: Option<MonotonicInstant>) -> PduResult<Vec<DvcMessage>> {
         let (shared, surfaces) = (&mut self.h264_decoder, &mut self.surface_h264_decoders);
+        let polling = self.held.has_pending().then(Stopwatch::start);
         self.held
             .collect(|key| poll_returned_picture(decoder_for(shared, surfaces, key)));
+        if let Some(polling) = polling {
+            self.frame_stats.add_decode(polling.elapsed());
+        }
         self.enforce_held_budget();
 
         let mut responses = Vec::new();
@@ -871,7 +893,10 @@ impl GraphicsPipelineClient {
         let Some(key) = self.held.front_pending_decoder() else {
             return true;
         };
-        if let Some(frame) = poll_returned_picture(self.held_picture_decoder(key)) {
+        let polling = Stopwatch::start();
+        let returned = poll_returned_picture(self.held_picture_decoder(key));
+        self.frame_stats.add_decode(polling.elapsed());
+        if let Some(frame) = returned {
             self.held.resolve_front(frame);
             return true;
         }
@@ -891,9 +916,11 @@ impl GraphicsPipelineClient {
             return true;
         }
         if self.decode_timeouts.flush_after <= waited && self.held.mark_front_flushed() {
+            let flushing = Stopwatch::start();
             if let Some(decoder) = self.held_picture_decoder(key) {
                 decoder.flush();
             }
+            self.frame_stats.add_decode(flushing.elapsed());
             return true;
         }
         false
@@ -969,6 +996,7 @@ impl GraphicsPipelineClient {
             }
             GfxPdu::StartFrame(start) => {
                 self.current_frame_id = Some(start.frame_id);
+                self.frame_stats = FrameStats::started_now();
                 self.progressive_decoder.begin_frame();
                 trace!(frame_id = start.frame_id, "StartFrame");
                 Ok(vec![])
@@ -979,6 +1007,7 @@ impl GraphicsPipelineClient {
             }
             GfxPdu::WireToSurface2(pdu) => {
                 trace!("WireToSurface2 (progressive codec)");
+                self.frame_stats.commands.insert(CommandKind::Progressive);
                 self.handler.on_wire_to_surface2(&pdu);
                 self.handle_wire_to_surface2(pdu)?;
                 Ok(vec![])
@@ -988,6 +1017,7 @@ impl GraphicsPipelineClient {
             // Surface operations
             GfxPdu::SolidFill(pdu) => {
                 trace!(surface_id = pdu.surface_id, "SolidFill");
+                self.frame_stats.commands.insert(CommandKind::SolidFill);
                 self.compositor
                     .solid_fill(pdu.surface_id, &pdu.fill_pixel, &pdu.rectangles);
                 self.handler.on_solid_fill(&pdu);
@@ -999,6 +1029,7 @@ impl GraphicsPipelineClient {
                     dst = pdu.destination_surface_id,
                     "SurfaceToSurface"
                 );
+                self.frame_stats.commands.insert(CommandKind::SurfaceToSurface);
                 self.compositor.surface_to_surface(
                     pdu.source_surface_id,
                     pdu.destination_surface_id,
@@ -1016,6 +1047,7 @@ impl GraphicsPipelineClient {
                     cache_slot = pdu.cache_slot,
                     "SurfaceToCache"
                 );
+                self.frame_stats.commands.insert(CommandKind::SurfaceToCache);
                 self.compositor
                     .surface_to_cache(pdu.surface_id, pdu.cache_slot, pdu.cache_key, &pdu.source_rectangle);
                 self.handler.on_surface_to_cache(&pdu);
@@ -1027,6 +1059,7 @@ impl GraphicsPipelineClient {
                     surface_id = pdu.surface_id,
                     "CacheToSurface"
                 );
+                self.frame_stats.commands.insert(CommandKind::CacheToSurface);
                 self.compositor
                     .cache_to_surface(pdu.cache_slot, pdu.surface_id, &pdu.destination_points);
                 self.handler.on_cache_to_surface(&pdu);
@@ -1382,6 +1415,7 @@ impl GraphicsPipelineClient {
             );
         }
 
+        self.frame_stats.commands.insert(pdu.codec_id.into());
         let result = match pdu.codec_id {
             Codec1Type::Avc420 => self.decode_avc420(pdu.surface_id, &pdu.destination_rectangle, &pdu.bitmap_data),
             Codec1Type::ClearCodec => {
@@ -1475,6 +1509,7 @@ impl GraphicsPipelineClient {
                 self.compositor
                     .apply_bitmap(update.surface_id, &update.destination_rectangle, &update.data);
                 self.handler.on_bitmap_updated(&update);
+                self.frame_stats.add_region();
             };
 
             if tile.update_rectangles.len() == 1 && tile.update_rectangles[0] == tile_rectangle {
@@ -1537,6 +1572,7 @@ impl GraphicsPipelineClient {
         let mut cursor = ReadCursor::new(bitmap_data);
         let stream = Avc420BitmapStream::decode(&mut cursor).map_err(|e| decode_err!(e))?;
         let behind_held_commands = !self.releasing && !self.held.is_empty();
+        self.frame_stats.add_h264_bytes(stream.data.len());
 
         // Taken before the decoder borrows `self`, and put back once the picture is painted.
         let mut picture = core::mem::take(&mut self.yuv420_scratch[0]);
@@ -1547,10 +1583,11 @@ impl GraphicsPipelineClient {
 
         // A decoder returning YUV planes is converted with the transform MS-RDPEGFX
         // specifies, whatever matrix it would convert with itself.
+        let decoding = Stopwatch::start();
         let status = if decoder.supports_yuv420() {
-            decoder
-                .decode_yuv420_into(stream.data, &mut picture)
-                .map_err(|e| pdu_other_err!("H.264 decode", source: e))?;
+            let outcome = decoder.decode_yuv420_into(stream.data, &mut picture);
+            self.frame_stats.add_decode(decoding.elapsed());
+            outcome.map_err(|e| pdu_other_err!("H.264 decode", source: e))?;
             if !behind_held_commands {
                 // Paint straight from the scratch picture, then keep its planes for the next decode.
                 let frame = DecodedPicture::Yuv420(picture);
@@ -1563,9 +1600,9 @@ impl GraphicsPipelineClient {
             // The held picture owns its planes, so the next decode allocates fresh ones.
             DecodeStatus::Ready(picture.into())
         } else {
-            decoder
-                .submit(stream.data)
-                .map_err(|e| pdu_other_err!("H.264 decode", source: e))?
+            let submitted = decoder.submit(stream.data);
+            self.frame_stats.add_decode(decoding.elapsed());
+            submitted.map_err(|e| pdu_other_err!("H.264 decode", source: e))?
         };
 
         let returned = match status {
@@ -1649,7 +1686,10 @@ impl GraphicsPipelineClient {
         // the `emit_update` closure on the uncompressed path).
         let compositor = &mut self.compositor;
         let handler = &mut self.handler;
-        let mut emit_avc420 = |destination_rectangle: ExclusiveRectangle, data: Vec<u8>| {
+        let stats = &mut self.frame_stats;
+        let mut emit_avc420 = |destination_rectangle: ExclusiveRectangle, data: Vec<u8>, converting: Stopwatch| {
+            stats.add_convert(converting.elapsed());
+            stats.add_region();
             let width = destination_rectangle.right - destination_rectangle.left;
             let height = destination_rectangle.bottom - destination_rectangle.top;
             let update = BitmapUpdate {
@@ -1668,6 +1708,7 @@ impl GraphicsPipelineClient {
             // No region metadata: fall back to the single bounding-box update,
             // copying from the frame origin. This matches the pre-#2042 behavior
             // for streams that legitimately omit regionRects.
+            let converting = Stopwatch::start();
             let cropped_data = match frame {
                 DecodedPicture::Rgba(frame) => {
                     crop_decoded_frame(frame.data(), frame.width(), frame.height(), dest_width, dest_height)
@@ -1679,7 +1720,7 @@ impl GraphicsPipelineClient {
                     bottom: dest_height,
                 }),
             };
-            emit_avc420(dest_rect.clone(), cropped_data);
+            emit_avc420(dest_rect.clone(), cropped_data, converting);
             return Ok(());
         }
 
@@ -1722,11 +1763,12 @@ impl GraphicsPipelineClient {
 
             // Copy pixels (x, y) -> (x, y): the source in the decoded frame is the
             // region's own top-left, not the frame origin.
+            let converting = Stopwatch::start();
             let data = match frame {
                 DecodedPicture::Rgba(frame) => copy_frame_region(frame.data(), frame.width(), &clipped),
                 DecodedPicture::Yuv420(picture) => picture.region_to_rgba(&clipped),
             };
-            emit_avc420(clipped, data);
+            emit_avc420(clipped, data, converting);
         }
         Ok(())
     }
@@ -1759,6 +1801,9 @@ impl GraphicsPipelineClient {
             Encoding::CHROMA => (None, Some(&stream.stream1)),
             _ => (Some(&stream.stream1), stream.stream2.as_ref()),
         };
+        self.frame_stats.add_h264_bytes(
+            main.map_or(0, |main| main.data.len()) + auxiliary.map_or(0, |auxiliary| auxiliary.data.len()),
+        );
         // Taken before the decoder borrows `self`, and put back once the views are applied.
         let [mut main_scratch, mut auxiliary_scratch] = core::mem::take(&mut self.yuv420_scratch);
         // The caller forwards AVC444 to the handler unless a YUV decoder is present.
@@ -1769,14 +1814,22 @@ impl GraphicsPipelineClient {
         // are one H.264 stream (MS-RDPEGFX 2.2.4.5), and a decoder that delays pictures would
         // pair a main view with the previous auxiliary view; the tests use a decoder that cannot
         // delay. Check a Windows server's AVC444 output with the decoder in use when changing this.
-        let main_view = main
+        let decoding = Stopwatch::start();
+        let main_decoded = main
             .map(|main| decoder.decode_yuv420_into(main.data, &mut main_scratch))
-            .transpose()
+            .transpose();
+        let auxiliary_decoded = if main_decoded.is_ok() {
+            auxiliary
+                .map(|auxiliary| decoder.decode_yuv420_into(auxiliary.data, &mut auxiliary_scratch))
+                .transpose()
+        } else {
+            Ok(None)
+        };
+        self.frame_stats.add_decode(decoding.elapsed());
+        let main_view = main_decoded
             .map_err(|e| pdu_other_err!("H.264 decode", source: e))?
             .map(|()| &main_scratch);
-        let auxiliary_view = auxiliary
-            .map(|auxiliary| decoder.decode_yuv420_into(auxiliary.data, &mut auxiliary_scratch))
-            .transpose()
+        let auxiliary_view = auxiliary_decoded
             .map_err(|e| pdu_other_err!("H.264 decode", source: e))?
             .map(|()| &auxiliary_scratch);
 
@@ -1808,12 +1861,14 @@ impl GraphicsPipelineClient {
                 entry.insert(Yuv444Frame::new(width, height))
             }
         };
+        let merging = Stopwatch::start();
         if let (Some(main), Some(view)) = (main, main_view) {
             frame.apply_main_view(view, &main.rectangles);
         }
         if let (Some(auxiliary), Some(view)) = (auxiliary, auxiliary_view) {
             frame.apply_auxiliary_view(layout, view, &auxiliary.rectangles);
         }
+        self.frame_stats.add_convert(merging.elapsed());
         // Keep both pictures' planes for the next update.
         self.yuv420_scratch = [main_scratch, auxiliary_scratch];
 
@@ -1835,9 +1890,12 @@ impl GraphicsPipelineClient {
             if !fresh {
                 continue;
             }
+            let converting = Stopwatch::start();
+            let data = frame.to_rgba(&clipped);
+            self.frame_stats.add_convert(converting.elapsed());
             let update = BitmapUpdate {
                 surface_id,
-                data: frame.to_rgba(&clipped),
+                data,
                 codec_id,
                 width: clipped.right - clipped.left,
                 height: clipped.bottom - clipped.top,
@@ -1846,6 +1904,7 @@ impl GraphicsPipelineClient {
             self.compositor
                 .apply_bitmap(surface_id, &update.destination_rectangle, &update.data);
             self.handler.on_bitmap_updated(&update);
+            self.frame_stats.add_region();
         }
         Ok(())
     }
@@ -1880,6 +1939,7 @@ impl GraphicsPipelineClient {
 
         self.compositor.apply_bitmap(surface_id, dest_rect, &update.data);
         self.handler.on_bitmap_updated(&update);
+        self.frame_stats.add_region();
         Ok(())
     }
 
@@ -1926,6 +1986,7 @@ impl GraphicsPipelineClient {
 
         self.compositor.apply_bitmap(surface_id, dest_rect, &update.data);
         self.handler.on_bitmap_updated(&update);
+        self.frame_stats.add_region();
         Ok(())
     }
 
@@ -2077,6 +2138,7 @@ impl GraphicsPipelineClient {
                     self.compositor
                         .apply_bitmap(surface_id, &update.destination_rectangle, &update.data);
                     self.handler.on_bitmap_updated(&update);
+                    self.frame_stats.add_region();
                 }
             }
         }
@@ -2110,6 +2172,7 @@ impl GraphicsPipelineClient {
                 data,
             };
             self.handler.on_bitmap_updated(&update);
+            self.frame_stats.add_region();
         }
         Ok(())
     }
@@ -2312,6 +2375,7 @@ impl GraphicsPipelineClient {
         self.compositor
             .apply_bitmap(update.surface_id, &update.destination_rectangle, &update.data);
         self.handler.on_bitmap_updated(&update);
+        self.frame_stats.add_region();
     }
 
     #[expect(clippy::as_conversions, reason = "Box<GfxPdu> to Box<dyn DvcEncode> coercion")]
@@ -2325,6 +2389,22 @@ impl GraphicsPipelineClient {
         self.compositor.end_frame();
 
         self.handler.on_frame_complete(frame_id);
+
+        let stats = core::mem::take(&mut self.frame_stats);
+        debug!(
+            frame_id,
+            codecs = %stats.commands,
+            h264_bytes = stats.h264_bytes,
+            decode_us = micros(stats.decode),
+            convert_us = micros(stats.convert),
+            total_us = micros(stats.total()),
+            regions = stats.regions,
+            "Frame done"
+        );
+        #[cfg(test)]
+        {
+            self.last_frame_stats = Some(stats);
+        }
 
         // Per [3.3.5.12]: client MUST send FrameAcknowledge after EndFrame.
         // QueueDepth counts queued bytes, not decoded/queued frames. This client
@@ -4280,5 +4360,177 @@ mod tests {
         assert_eq!(ack.frame_id, 7);
         assert_eq!(ack.total_frames_decoded, 4);
         assert_eq!(ack.queue_depth, QueueDepth::Unavailable);
+    }
+
+    fn planar_wire(width: u16, height: u16) -> Vec<u8> {
+        use ironrdp_graphics::rdp6::{BitmapStreamEncoder, RgbChannels};
+
+        let rgb = vec![0x40u8; usize::from(width) * usize::from(height) * 3];
+        let mut encoded = vec![0u8; rgb.len() * 4 + 64];
+        let len = BitmapStreamEncoder::new(usize::from(width), usize::from(height))
+            .encode_bitmap::<RgbChannels>(&rgb, &mut encoded, false)
+            .unwrap();
+        encoded.truncate(len);
+        encoded
+    }
+
+    /// The `Frame done` record names the frame's codecs and counts its updates, and the next
+    /// frame starts from an empty record.
+    #[test]
+    fn frame_stats_record_codecs_and_regions_per_frame() {
+        let mut client = GraphicsPipelineClient::new(Box::new(TestHandler), None);
+        client
+            .handle_pdu(GfxPdu::CreateSurface(crate::pdu::CreateSurfacePdu {
+                surface_id: 1,
+                width: 8,
+                height: 8,
+                pixel_format: PixelFormat::XRgb,
+            }))
+            .unwrap();
+
+        start_frame(&mut client, 1);
+        client
+            .handle_pdu(GfxPdu::WireToSurface1(crate::pdu::WireToSurface1Pdu {
+                surface_id: 1,
+                codec_id: Codec1Type::Planar,
+                pixel_format: PixelFormat::XRgb,
+                destination_rectangle: ExclusiveRectangle {
+                    left: 0,
+                    top: 0,
+                    right: 4,
+                    bottom: 2,
+                },
+                bitmap_data: planar_wire(4, 2),
+            }))
+            .unwrap();
+        client
+            .handle_pdu(GfxPdu::SolidFill(SolidFillPdu {
+                surface_id: 1,
+                fill_pixel: crate::pdu::Color {
+                    b: 0,
+                    g: 0,
+                    r: 0,
+                    xa: 0,
+                },
+                rectangles: vec![ExclusiveRectangle {
+                    left: 0,
+                    top: 4,
+                    right: 8,
+                    bottom: 8,
+                }],
+            }))
+            .unwrap();
+        end_frame(&mut client, 1);
+
+        let stats = client.last_frame_stats().expect("frame 1 recorded");
+        assert_eq!(stats.commands.to_string(), "planar+solidfill");
+        assert_eq!(stats.regions, 1);
+        assert_eq!(stats.h264_bytes, 0);
+        assert!(stats.started.is_some());
+
+        start_frame(&mut client, 2);
+        end_frame(&mut client, 2);
+        let stats = client.last_frame_stats().expect("frame 2 recorded");
+        assert_eq!(stats.commands.to_string(), "none");
+        assert_eq!(stats.regions, 0);
+    }
+
+    /// An AVC420 frame reports its H.264 payload and one update per region rectangle.
+    #[test]
+    fn frame_stats_count_avc420_bytes_and_regions() {
+        let mut client = GraphicsPipelineClient::new(
+            Box::new(TestHandler),
+            Some(Box::new(CoordinateDecoder { width: 64, height: 64 })),
+        );
+        client
+            .handle_pdu(GfxPdu::CreateSurface(crate::pdu::CreateSurfacePdu {
+                surface_id: 1,
+                width: 64,
+                height: 64,
+                pixel_format: PixelFormat::XRgb,
+            }))
+            .unwrap();
+        let rects = [
+            ExclusiveRectangle {
+                left: 0,
+                top: 0,
+                right: 16,
+                bottom: 16,
+            },
+            ExclusiveRectangle {
+                left: 32,
+                top: 32,
+                right: 48,
+                bottom: 48,
+            },
+        ];
+
+        start_frame(&mut client, 7);
+        client
+            .handle_pdu(GfxPdu::WireToSurface1(crate::pdu::WireToSurface1Pdu {
+                surface_id: 1,
+                codec_id: Codec1Type::Avc420,
+                pixel_format: PixelFormat::XRgb,
+                destination_rectangle: ExclusiveRectangle {
+                    left: 0,
+                    top: 0,
+                    right: 48,
+                    bottom: 48,
+                },
+                bitmap_data: encode_avc420_wire(&rects),
+            }))
+            .unwrap();
+        end_frame(&mut client, 7);
+
+        let stats = client.last_frame_stats().expect("frame recorded");
+        assert_eq!(stats.commands.to_string(), "avc420");
+        assert_eq!(stats.regions, 2);
+        // `encode_avc420_wire` carries a one-byte H.264 payload.
+        assert_eq!(stats.h264_bytes, 1);
+    }
+
+    /// `EndFrame` without `StartFrame`, and `StartFrame` twice, are recorded without a panic.
+    #[test]
+    fn frame_stats_tolerate_unpaired_frame_markers() {
+        let mut client = GraphicsPipelineClient::new(Box::new(TestHandler), None);
+        client
+            .handle_pdu(GfxPdu::CreateSurface(crate::pdu::CreateSurfacePdu {
+                surface_id: 1,
+                width: 8,
+                height: 8,
+                pixel_format: PixelFormat::XRgb,
+            }))
+            .unwrap();
+        let fill = || {
+            GfxPdu::SolidFill(SolidFillPdu {
+                surface_id: 1,
+                fill_pixel: crate::pdu::Color {
+                    b: 0,
+                    g: 0,
+                    r: 0,
+                    xa: 0,
+                },
+                rectangles: vec![ExclusiveRectangle {
+                    left: 0,
+                    top: 0,
+                    right: 1,
+                    bottom: 1,
+                }],
+            })
+        };
+
+        client.handle_pdu(fill()).unwrap();
+        end_frame(&mut client, 1);
+        let stats = client.last_frame_stats().expect("unstarted frame recorded");
+        assert!(stats.started.is_none());
+        assert!(stats.commands.contains(CommandKind::SolidFill));
+
+        start_frame(&mut client, 2);
+        client.handle_pdu(fill()).unwrap();
+        start_frame(&mut client, 3);
+        end_frame(&mut client, 3);
+        let stats = client.last_frame_stats().expect("frame 3 recorded");
+        assert!(stats.started.is_some());
+        assert_eq!(stats.commands.to_string(), "none", "StartFrame resets the record");
     }
 }
