@@ -3451,7 +3451,16 @@ async fn connect_direct(
 /// Opens the TCP connection of a direct transport.
 ///
 /// After a server redirection, the target's hosts are tried in order of preference.
+/// The configured TCP stream hook sees the stream before it is used.
 async fn tcp_connect_destination(config: &Config) -> ConnectorResult<TcpStream> {
+    let stream = tcp_connect_destination_host(config).await?;
+    if let Some(hook) = config.tcp_stream_hook.as_ref() {
+        hook(&stream).map_err(|e| ironrdp_connector::custom_err!("TCP stream hook", e))?;
+    }
+    Ok(stream)
+}
+
+async fn tcp_connect_destination_host(config: &Config) -> ConnectorResult<TcpStream> {
     let port = config.destination.port();
     let hosts = config
         .redirection
@@ -7390,6 +7399,50 @@ mod tests {
         assert!(clone.auto_reconnect_cookie_available());
         sender.session_status.set_auto_reconnect_cookie_available(false);
         assert!(!clone.auto_reconnect_cookie_available());
+    }
+
+    #[test]
+    fn tcp_stream_hook_sees_the_connected_stream_and_its_error_fails_the_attempt() {
+        use std::sync::Mutex;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind a loopback listener");
+            let address = listener.local_addr().expect("listener address");
+            let builder = || {
+                test_config_builder().with_destination(crate::config::Destination::from_parts(
+                    address.ip().to_string(),
+                    address.port(),
+                ))
+            };
+
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let hook_seen = Arc::clone(&seen);
+            let config = builder()
+                .with_tcp_stream_hook(Arc::new(move |stream| {
+                    hook_seen.lock().expect("hook record").push(stream.peer_addr()?);
+                    Ok(())
+                }))
+                .build()
+                .expect("valid configuration");
+            tcp_connect_destination(&config).await.expect("connect with a hook");
+            tcp_connect_destination(&config).await.expect("connect again with the hook");
+            assert_eq!(*seen.lock().expect("hook record"), [address, address]);
+
+            let config = builder()
+                .with_tcp_stream_hook(Arc::new(|_| Err(io::Error::other("refused by the hook"))))
+                .build()
+                .expect("valid configuration");
+            let error = tcp_connect_destination(&config)
+                .await
+                .expect_err("a hook error fails the attempt");
+            assert!(error.to_string().contains("TCP stream hook"), "{error}");
+        });
     }
 
     #[test]

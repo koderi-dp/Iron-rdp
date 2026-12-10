@@ -23,6 +23,11 @@ pub use ironrdp_rdpeudp::pdu::UdpVersion;
 pub use ironrdp_vmconnect::Mode as VmConnectMode;
 // ── Extension registry ────────────────────────────────────────────────────────
 
+/// Called with every TCP stream a direct connection opens, right after it connects.
+///
+/// See [`ConfigBuilder::with_tcp_stream_hook`].
+pub type TcpStreamHook = Arc<dyn Fn(&tokio::net::TcpStream) -> std::io::Result<()> + Send + Sync>;
+
 type StaticChannelFn = Arc<dyn Fn(&mut ironrdp_connector::ClientConnector, &PropertySet) + Send + Sync>;
 type DvcChannelFn = Arc<dyn Fn(&mut ironrdp_dvc::DrdynvcClient, &PropertySet) + Send + Sync>;
 
@@ -129,6 +134,7 @@ pub struct Config {
     pub(crate) input_keepalive_interval: Option<Duration>,
     pub(crate) fake_events_interval: Option<Duration>,
     pub(crate) tcp_connect_attempt_timeout: Option<Duration>,
+    pub(crate) tcp_stream_hook: Option<TcpStreamHook>,
     pub(crate) channels: ChannelConfig,
     pub(crate) administrative_session: bool,
     pub(crate) load_balance_info: Option<String>,
@@ -283,6 +289,11 @@ impl Config {
         self.tcp_connect_attempt_timeout
     }
 
+    /// Callback for every freshly connected TCP stream of a direct connection.
+    pub fn tcp_stream_hook(&self) -> Option<&TcpStreamHook> {
+        self.tcp_stream_hook.as_ref()
+    }
+
     /// Channel/codec runtime toggles.
     pub fn channels(&self) -> &ChannelConfig {
         &self.channels
@@ -374,6 +385,7 @@ impl fmt::Debug for Config {
         s.field("input_keepalive_interval", &self.input_keepalive_interval);
         s.field("fake_events_interval", &self.fake_events_interval);
         s.field("tcp_connect_attempt_timeout", &self.tcp_connect_attempt_timeout);
+        s.field("tcp_stream_hook", &self.tcp_stream_hook.as_ref().map(|_| "<configured>"));
         s.field("channels", &self.channels);
         s.field("administrative_session", &self.administrative_session);
         s.field("load_balance_info", &self.load_balance_info);
@@ -1100,6 +1112,7 @@ pub struct ConfigBuilder {
     input_keepalive_interval: Option<Duration>,
     fake_events_interval: Option<Duration>,
     tcp_connect_attempt_timeout: Option<Duration>,
+    tcp_stream_hook: Option<TcpStreamHook>,
     channels: ChannelConfig,
     #[cfg(any(feature = "sound", feature = "rdpdr"))]
     audio_quality_mode: Option<AudioQualityMode>,
@@ -1914,6 +1927,19 @@ impl ConfigBuilder {
     #[must_use]
     pub fn with_tcp_connect_attempt_timeout(mut self, timeout: Duration) -> Self {
         self.tcp_connect_attempt_timeout = Some(timeout);
+        self
+    }
+
+    /// Set a callback for every TCP stream a direct connection opens.
+    ///
+    /// The callback runs right after the stream connects and before any byte is exchanged, for
+    /// the configured destination and for every redirection target, on every connection attempt
+    /// including reconnects. It lets the embedder set socket options (keepalive, timeouts) or
+    /// keep a duplicate of the socket for measurements. An error fails the connection attempt.
+    /// Gateway, WebSocket, named-pipe and Hyper-V socket transports do not call it.
+    #[must_use]
+    pub fn with_tcp_stream_hook(mut self, hook: TcpStreamHook) -> Self {
+        self.tcp_stream_hook = Some(hook);
         self
     }
 
@@ -3046,6 +3072,7 @@ impl ConfigBuilder {
             input_keepalive_interval: self.input_keepalive_interval,
             fake_events_interval: self.fake_events_interval,
             tcp_connect_attempt_timeout: self.tcp_connect_attempt_timeout,
+            tcp_stream_hook: self.tcp_stream_hook,
             channels: self.channels,
             administrative_session: self.administrative_session,
             load_balance_info: self.load_balance_info,
