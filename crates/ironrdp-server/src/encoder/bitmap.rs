@@ -57,6 +57,7 @@ impl BitmapEncoder {
                 // its last column; the destination rectangle below stays the
                 // real area, so the padding is never drawn.
                 let enc_w = tile_w.next_multiple_of(4);
+                let row_bytes = usize::from(enc_w) * bytes_per_pixel;
                 let row_len = usize::from(tile_w) * bytes_per_pixel;
                 let col = usize::from(left) * bytes_per_pixel;
 
@@ -85,12 +86,12 @@ impl BitmapEncoder {
                     compression_flags: Compression::BITMAP_COMPRESSION,
                     compressed_data_header: Some(bitmap::CompressedDataHeader {
                         main_body_size: cast_length!("main body size", len).map_err(BitmapEncodeError::Encode)?,
-                        scan_width: enc_w,
-                        uncompressed_size: cast_length!(
-                            "uncompressed size",
-                            usize::from(tile_h) * usize::from(enc_w) * bytes_per_pixel
-                        )
-                        .map_err(BitmapEncodeError::Encode)?,
+                        // The length of a decompressed row in bytes, so that it times the height is
+                        // cbUncompressedSize: mstsc ends the session with a protocol error (0xD06) on a
+                        // 32 bpp bitmap whose scan width is given in pixels.
+                        scan_width: cast_length!("scan width", row_bytes).map_err(BitmapEncodeError::Encode)?,
+                        uncompressed_size: cast_length!("uncompressed size", usize::from(tile_h) * row_bytes)
+                            .map_err(BitmapEncodeError::Encode)?,
                     }),
                     bitmap_data: &self.buffer[..len],
                 };

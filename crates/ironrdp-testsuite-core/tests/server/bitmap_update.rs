@@ -184,6 +184,29 @@ fn bitmap_update_of_odd_width_has_scan_width_divisible_by_4() {
     assert_draws_exactly(&pdus, &update);
 }
 
+// oracle: reference mstsc (Windows 11 build 28000, live): a 64x64 32 bpp planar tile whose TS_CD_HEADER has
+// cbScanWidth 64 and cbUncompressedSize 16384 ends the session with disconnect reason 0xD06 ("protocol error");
+// the same tile with cbScanWidth 256 is accepted
+#[test]
+fn bitmap_update_scan_width_is_the_row_length_in_bytes() {
+    let pdus = encode(bitmap(0, 0, 67, 3));
+    for_each_tile(&pdus, |tile| {
+        let header = tile.compressed_data_header.as_ref().expect("compressed bitmap");
+        assert_eq!(
+            header.scan_width,
+            tile.width * tile.bits_per_pixel / 8,
+            "scan width of the bitmap at {:?}",
+            tile.rectangle
+        );
+        assert_eq!(
+            u32::from(header.scan_width) * u32::from(tile.height),
+            u32::from(header.uncompressed_size),
+            "scan width times height of the bitmap at {:?}",
+            tile.rectangle
+        );
+    });
+}
+
 #[test]
 fn bitmap_update_after_a_larger_one_is_sent_as_on_its_own() {
     let small = bitmap(8, 4, 67, 3);
