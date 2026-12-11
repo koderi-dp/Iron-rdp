@@ -1,12 +1,14 @@
 use core::net::SocketAddr;
 use core::num::{NonZeroU16, NonZeroUsize};
-#[cfg(feature = "gateway")]
+#[cfg(any(feature = "gateway", feature = "udp"))]
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "location")]
 use core::sync::atomic::{AtomicU8, Ordering as LocationOrdering};
 #[cfg(feature = "gateway")]
-use core::task::{Context, Poll};
+use core::task::Context;
+#[cfg(any(feature = "gateway", feature = "udp"))]
+use core::task::Poll;
 use core::time::Duration;
 use std::io;
 use std::sync::Arc;
