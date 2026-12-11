@@ -4,5 +4,10 @@
 #[cfg(windows)]
 mod media_foundation;
 
+#[cfg(all(windows, feature = "test-support"))]
+pub use media_foundation::test_support;
 #[cfg(windows)]
-pub use media_foundation::{HardwareDecode, MediaFoundationH264Decoder, MediaFoundationOptions, YuvMatrix};
+pub use media_foundation::{
+    AdapterLuid, HardwareDecode, MediaFoundationH264Decoder, MediaFoundationOptions, PictureOutput, SharedNv12Picture,
+    YuvMatrix,
+};

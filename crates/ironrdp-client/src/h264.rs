@@ -10,7 +10,7 @@ use std::sync::{Arc, mpsc};
 
 use ironrdp_egfx::decode::{DecodedFrame, DecodedPicture, DecoderError, DecoderResult, H264Decoder, Yuv420Frame};
 #[cfg(windows)]
-pub use ironrdp_egfx_native::{HardwareDecode, MediaFoundationOptions};
+pub use ironrdp_egfx_native::{AdapterLuid, HardwareDecode, MediaFoundationOptions, PictureOutput, SharedNv12Picture};
 use tracing::warn;
 
 /// Longest time [`H264Decoder::wait_until_ready`] waits for a decoder started in the background.
@@ -63,7 +63,9 @@ impl H264DecoderFactory {
     }
 
     /// Decoder transform shipped with Windows, through Media Foundation, decoding as `options`
-    /// ask: with [`HardwareDecode::Auto`], on the GPU when it can, else on the CPU.
+    /// ask: with [`HardwareDecode::Auto`], on the GPU when it can, else on the CPU. With
+    /// [`PictureOutput::SharedTexture`] as well, a graphics pipeline in external composition gets
+    /// its pictures as [`SharedNv12Picture`]s that stay on the GPU.
     #[cfg(windows)]
     pub fn media_foundation_with(options: MediaFoundationOptions) -> Self {
         use ironrdp_egfx_native::{MediaFoundationH264Decoder, YuvMatrix};
@@ -201,10 +203,39 @@ mod tests {
     #[test]
     fn media_foundation_with_creates_a_decoder_with_and_without_hardware() {
         for hardware in [HardwareDecode::Off, HardwareDecode::Auto] {
-            let factory = H264DecoderFactory::media_foundation_with(MediaFoundationOptions { hardware });
-            let mut decoder = factory.create().expect("Media Foundation decoder");
-            assert!(decoder.wait_until_ready());
-            assert!(decoder.supports_yuv420());
+            for output in [PictureOutput::Memory, PictureOutput::SharedTexture] {
+                let options = MediaFoundationOptions {
+                    hardware,
+                    output,
+                    adapter: None,
+                };
+                let factory = H264DecoderFactory::media_foundation_with(options);
+                let mut decoder = factory.create().expect("Media Foundation decoder");
+                assert!(decoder.wait_until_ready());
+                assert!(decoder.supports_yuv420());
+                // Pictures stay on the GPU only when asked for, and only with hardware.
+                if hardware == HardwareDecode::Off || output == PictureOutput::Memory {
+                    assert!(!decoder.supports_opaque_pictures(), "{options:?}");
+                }
+            }
         }
+    }
+
+    /// A decoder started in the background reports whether it shares pictures once it is ready.
+    #[test]
+    fn a_background_decoder_reports_shared_pictures_like_the_decoder() {
+        let options = MediaFoundationOptions {
+            hardware: HardwareDecode::Auto,
+            output: PictureOutput::SharedTexture,
+            adapter: None,
+        };
+        let factory = H264DecoderFactory::media_foundation_with(options);
+        let direct = factory
+            .create()
+            .expect("Media Foundation decoder")
+            .supports_opaque_pictures();
+        let mut background = factory.create_in_background();
+        assert!(background.wait_until_ready());
+        assert_eq!(background.supports_opaque_pictures(), direct);
     }
 }

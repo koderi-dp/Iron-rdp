@@ -12,6 +12,11 @@ with Windows (`CLSID_MSH264DecoderMFT`), so no codec has to be bundled:
 - `decode_yuv420` returns the planes instead, which the graphics pipeline converts itself and
   recombines for AVC444.
 - Format changes mid-stream (new resolution) are followed.
+- With `MediaFoundationOptions`, the embedder can have it decode on the GPU (`HardwareDecode::Auto`),
+  on a given adapter, and keep the pictures there (`PictureOutput::SharedTexture`): each picture is
+  copied into a texture of a small pool that other Direct3D 11 and 12 devices open by NT handle,
+  with a shared fence telling when the copy is done (`SharedNv12Picture`). Whatever cannot be set up
+  falls back to decoding on the CPU.
 
 The transform lives on a worker thread initialized for the multithreaded apartment, so the decoder
 is `Send` and can be used from any thread. Windows editions without the Media Feature Pack have no

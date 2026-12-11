@@ -1,20 +1,24 @@
 //! H.264 decoding with the Media Foundation decoder transform.
 
+mod shared;
+
 use core::time::Duration;
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 
-use ironrdp_egfx::decode::{DecodedFrame, DecoderError, DecoderResult, H264Decoder, Yuv420Frame};
+use ironrdp_egfx::decode::{
+    DecodedFrame, DecodedPicture, DecoderError, DecoderResult, H264Decoder, OpaquePicture, Yuv420Frame,
+};
 use ironrdp_egfx::pdu::{avc_to_annex_b_into, is_avc_format};
 use tracing::{debug, warn};
-use windows::Win32::Foundation::HMODULE;
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Foundation::{E_FAIL, HMODULE};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_DECODER_PROFILE_H264_VLD_NOFGT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
     D3D11CreateDevice, ID3D11Device, ID3D11Multithread, ID3D11Texture2D, ID3D11VideoDevice,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIFactory1};
 use windows::Win32::Media::MediaFoundation::{
     CLSID_MSH264DecoderMFT, IMF2DBuffer2, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample,
     IMFTransform, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
@@ -53,9 +57,26 @@ fn coefficients(matrix: YuvMatrix) -> (i32, i32, [i32; 4]) {
     }
 }
 
+pub use shared::{AdapterLuid, SharedNv12Picture};
+
 enum Command {
-    Decode(Vec<u8>, mpsc::SyncSender<DecoderResult<Picture>>),
+    Decode(Vec<u8>, Want, mpsc::SyncSender<DecoderResult<Decoded>>),
     Reset,
+}
+
+/// Where the caller wants the decoded picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Want {
+    /// In system memory.
+    Memory,
+    /// In a shared texture when the decoder makes them, otherwise in system memory.
+    Shared,
+}
+
+/// A picture the worker decoded.
+enum Decoded {
+    Memory(Picture),
+    Shared(SharedNv12Picture),
 }
 
 /// A decoded NV12 picture.
@@ -75,28 +96,68 @@ pub enum HardwareDecode {
     /// Decode through DirectX Video Acceleration on a hardware Direct3D 11 device, and on the CPU
     /// when the GPU, its driver or the transform cannot.
     ///
-    /// Pictures are still copied back to system memory.
+    /// Where the pictures go is [`MediaFoundationOptions::output`].
     Auto,
+}
+
+/// Where a decoder decoding on the GPU puts the pictures [`H264Decoder::decode_picture`] returns.
+///
+/// [`H264Decoder::decode`] and [`H264Decoder::decode_yuv420`] always copy them to system memory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PictureOutput {
+    /// Copied to system memory: [`DecodedPicture::Yuv420`].
+    #[default]
+    Memory,
+    /// Copied on the GPU into a texture other devices can open: a [`DecodedPicture::Opaque`]
+    /// picture whose handle is a [`SharedNv12Picture`]. Nothing is copied to system memory, except
+    /// while the decoder's textures are all held by pictures: then the picture comes as
+    /// [`DecodedPicture::Yuv420`] planes, so a consumer must take both.
+    ///
+    /// Only a graphics pipeline in external composition uses such pictures. When the device
+    /// cannot share textures and fences, the decoder decodes on the CPU instead, and
+    /// [`H264Decoder::supports_opaque_pictures`] is `false`.
+    SharedTexture,
 }
 
 /// How [`MediaFoundationH264Decoder`] decodes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MediaFoundationOptions {
     pub hardware: HardwareDecode,
+    /// Where pictures decoded on the GPU go. Ignored with [`HardwareDecode::Off`].
+    pub output: PictureOutput,
+    /// The adapter the decoder's device must be on, such as the one whose device consumes
+    /// [`SharedNv12Picture`]s; the default adapter when `None`. When that adapter is not there or
+    /// cannot decode, the decoder decodes on the CPU. Ignored with [`HardwareDecode::Off`].
+    pub adapter: Option<AdapterLuid>,
 }
 
 /// Creates the Direct3D 11 device the transform decodes on.
-type CreateDevice = fn() -> windows::core::Result<ID3D11Device>;
+type CreateDevice = Box<dyn FnOnce() -> windows::core::Result<ID3D11Device> + Send>;
+
+/// What the worker needs to decode on the GPU.
+struct GpuSetup {
+    create_device: CreateDevice,
+    /// Share pictures through a pool of at most this many textures, and count their handles there.
+    share: Option<(usize, shared::HandleCount)>,
+}
+
+/// How the worker set the transform up.
+#[derive(Debug, Clone, Copy)]
+struct Started {
+    hardware: bool,
+    shared: bool,
+}
 
 /// H.264 decoder backed by the Microsoft H.264 decoder transform shipped with Windows.
 ///
 /// [`H264Decoder::decode`] converts pictures with the matrix given at creation, and
-/// [`H264Decoder::decode_yuv420`] returns their planes.
+/// [`H264Decoder::decode_yuv420`] returns their planes. With [`PictureOutput::SharedTexture`],
+/// [`H264Decoder::decode_picture`] returns pictures that stay on the GPU.
 pub struct MediaFoundationH264Decoder {
     commands: Option<mpsc::Sender<Command>>,
     thread: Option<JoinHandle<()>>,
     matrix: YuvMatrix,
-    hardware: bool,
+    started: Started,
 }
 
 impl MediaFoundationH264Decoder {
@@ -109,35 +170,50 @@ impl MediaFoundationH264Decoder {
 
     /// Creates a decoder converting pictures with `matrix`, decoding as `options` ask.
     ///
-    /// With [`HardwareDecode::Auto`], a failure to set up decoding on the GPU is logged and the
-    /// decoder decodes on the CPU; [`MediaFoundationH264Decoder::uses_hardware`] tells which.
+    /// With [`HardwareDecode::Auto`], a failure to set up decoding on the GPU (for
+    /// [`PictureOutput::SharedTexture`], sharing included) is logged and the decoder decodes on
+    /// the CPU; [`MediaFoundationH264Decoder::uses_hardware`] tells which.
     /// Fails when Media Foundation or its H.264 decoder is unavailable.
     pub fn with_options(matrix: YuvMatrix, options: MediaFoundationOptions) -> DecoderResult<Self> {
-        let create_device: Option<CreateDevice> = match options.hardware {
+        let share = (shared::SHARED_TEXTURE_LIMIT, shared::HandleCount::default());
+        Self::with_share(matrix, options, share)
+    }
+
+    /// Like [`MediaFoundationH264Decoder::with_options`], sharing through at most `limit` textures
+    /// whose handles `handles` counts.
+    fn with_share(
+        matrix: YuvMatrix,
+        options: MediaFoundationOptions,
+        (limit, handles): (usize, shared::HandleCount),
+    ) -> DecoderResult<Self> {
+        let gpu = match options.hardware {
             HardwareDecode::Off => None,
-            HardwareDecode::Auto => Some(create_hardware_device),
+            HardwareDecode::Auto => Some(GpuSetup {
+                create_device: device_creator(options.adapter),
+                share: (options.output == PictureOutput::SharedTexture).then_some((limit, handles)),
+            }),
         };
-        Self::start(matrix, create_device)
+        Self::start(matrix, gpu)
     }
 
     /// Whether the transform decodes on a Direct3D 11 device.
     pub fn uses_hardware(&self) -> bool {
-        self.hardware
+        self.started.hardware
     }
 
-    fn start(matrix: YuvMatrix, create_device: Option<CreateDevice>) -> DecoderResult<Self> {
+    fn start(matrix: YuvMatrix, gpu: Option<GpuSetup>) -> DecoderResult<Self> {
         let (commands, command_receiver) = mpsc::channel();
         let (ready, ready_receiver) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
             .name("h264-decoder".to_owned())
-            .spawn(move || worker_main(&command_receiver, &ready, create_device))
+            .spawn(move || worker_main(&command_receiver, &ready, gpu))
             .map_err(|error| DecoderError::new("failed to spawn the H.264 decoder thread", error))?;
         match ready_receiver.recv_timeout(START_TIMEOUT) {
-            Ok(Ok(hardware)) => Ok(Self {
+            Ok(Ok(started)) => Ok(Self {
                 commands: Some(commands),
                 thread: Some(thread),
                 matrix,
-                hardware,
+                started,
             }),
             Ok(Err(error)) => {
                 let _ = thread.join();
@@ -152,14 +228,24 @@ impl MediaFoundationH264Decoder {
         }
     }
 
-    fn decode_picture(&mut self, data: &[u8]) -> DecoderResult<Picture> {
+    /// Decodes `data` into a picture in system memory.
+    fn decode_to_memory(&mut self, data: &[u8]) -> DecoderResult<Picture> {
+        match self.request(data, Want::Memory)? {
+            Decoded::Memory(picture) => Ok(picture),
+            Decoded::Shared(_) => Err(DecoderError::msg(
+                "the H.264 decoder shared a picture asked for in memory",
+            )),
+        }
+    }
+
+    fn request(&mut self, data: &[u8], want: Want) -> DecoderResult<Decoded> {
         let commands = self
             .commands
             .as_ref()
             .ok_or_else(|| DecoderError::msg("the H.264 decoder thread has stopped"))?;
         let (reply, response) = mpsc::sync_channel(1);
         commands
-            .send(Command::Decode(data.to_vec(), reply))
+            .send(Command::Decode(data.to_vec(), want, reply))
             .map_err(|_| DecoderError::msg("the H.264 decoder thread has stopped"))?;
         match response.recv_timeout(DECODE_TIMEOUT) {
             Ok(result) => result,
@@ -176,7 +262,7 @@ impl MediaFoundationH264Decoder {
 
 impl H264Decoder for MediaFoundationH264Decoder {
     fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
-        let Picture { pixels, format, .. } = self.decode_picture(data)?;
+        let Picture { pixels, format, .. } = self.decode_to_memory(data)?;
         let (Ok(width), Ok(height)) = (usize::try_from(format.width), usize::try_from(format.height)) else {
             return Err(DecoderError::msg("H.264 picture dimensions overflow"));
         };
@@ -186,12 +272,32 @@ impl H264Decoder for MediaFoundationH264Decoder {
     }
 
     fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
-        let Picture { pixels, format, .. } = self.decode_picture(data)?;
+        let Picture { pixels, format, .. } = self.decode_to_memory(data)?;
         nv12_to_yuv420(&pixels, format)
     }
 
     fn supports_yuv420(&self) -> bool {
         true
+    }
+
+    /// With [`PictureOutput::SharedTexture`] and a device that shares, a [`SharedNv12Picture`] in
+    /// a [`DecodedPicture::Opaque`] picture, or YUV planes while every shared texture is held;
+    /// otherwise YUV planes.
+    fn decode_picture(&mut self, data: &[u8]) -> DecoderResult<DecodedPicture> {
+        if !self.started.shared {
+            return self.decode_yuv420(data).map(DecodedPicture::Yuv420);
+        }
+        match self.request(data, Want::Shared)? {
+            Decoded::Shared(picture) => {
+                let (width, height) = (picture.width(), picture.height());
+                Ok(OpaquePicture::new(Box::new(picture), width, height).into())
+            }
+            Decoded::Memory(Picture { pixels, format, .. }) => nv12_to_yuv420(&pixels, format).map(Into::into),
+        }
+    }
+
+    fn supports_opaque_pictures(&self) -> bool {
+        self.started.shared
     }
 
     fn reset(&mut self) {
@@ -213,8 +319,8 @@ impl Drop for MediaFoundationH264Decoder {
 
 fn worker_main(
     commands: &mpsc::Receiver<Command>,
-    ready: &mpsc::SyncSender<Result<bool, windows::core::Error>>,
-    create_device: Option<CreateDevice>,
+    ready: &mpsc::SyncSender<Result<Started, windows::core::Error>>,
+    gpu: Option<GpuSetup>,
 ) {
     let _media_foundation = match MediaFoundationThread::initialize() {
         Ok(media_foundation) => media_foundation,
@@ -223,20 +329,24 @@ fn worker_main(
             return;
         }
     };
-    let mut transform = match Transform::create(create_device) {
+    let mut transform = match Transform::create(gpu) {
         Ok(transform) => transform,
         Err(error) => {
             let _ = ready.send(Err(error));
             return;
         }
     };
-    if ready.send(Ok(transform.gpu.is_some())).is_err() {
+    let started = Started {
+        hardware: transform.gpu.is_some(),
+        shared: transform.shared.is_some(),
+    };
+    if ready.send(Ok(started)).is_err() {
         return;
     }
     while let Ok(command) = commands.recv() {
         match command {
-            Command::Decode(data, reply) => {
-                let _ = reply.send(transform.decode(&data));
+            Command::Decode(data, want, reply) => {
+                let _ = reply.send(transform.decode(&data, want));
             }
             Command::Reset => transform.flush(),
         }
@@ -282,8 +392,12 @@ struct Transform {
     transform: IMFTransform,
     /// The device the transform decodes on, if any.
     gpu: Option<Gpu>,
+    /// The shared textures pictures are copied into, when the device shares them.
+    shared: Option<shared::SharedOutput>,
     /// A picture came back in system memory although the transform decodes on a device.
     noticed_cpu_output: bool,
+    /// A picture was copied to memory because every shared texture was held.
+    noticed_full_pool: bool,
     output: OutputFormat,
     sample_time: i64,
     annex_b: Vec<u8>,
@@ -320,6 +434,7 @@ struct Gpu {
     /// Held for as long as the transform uses the device.
     _manager: IMFDXGIDeviceManager,
     adapter: String,
+    luid: AdapterLuid,
 }
 
 impl Gpu {
@@ -362,11 +477,12 @@ impl Gpu {
         // transform references for as long as it keeps it.
         unsafe { transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw().addr()) }
             .map_err(SetupError::at("handing the device to the transform"))?;
-        let adapter = adapter_description(&device).unwrap_or_default();
+        let (adapter, luid) = adapter_identity(&device).map_err(SetupError::at("identifying the adapter"))?;
         Ok(Self {
             device,
             _manager: manager,
             adapter,
+            luid,
         })
     }
 }
@@ -389,25 +505,27 @@ fn decodes_h264(device: &ID3D11Device) -> bool {
             .is_ok_and(|supported| supported.as_bool())
 }
 
-fn adapter_description(device: &ID3D11Device) -> windows::core::Result<String> {
+/// The name and LUID of the adapter `device` is on.
+fn adapter_identity(device: &ID3D11Device) -> windows::core::Result<(String, AdapterLuid)> {
     let dxgi: IDXGIDevice = device.cast()?;
     // SAFETY: valid DXGI device.
     let adapter = unsafe { dxgi.GetAdapter() }?;
     // SAFETY: valid adapter.
-    let description = unsafe { adapter.GetDesc() }?.Description;
-    let length = description
-        .iter()
-        .position(|unit| *unit == 0)
-        .unwrap_or(description.len());
-    Ok(String::from_utf16_lossy(&description[..length]))
+    let description = unsafe { adapter.GetDesc() }?;
+    let name = description.Description;
+    let length = name.iter().position(|unit| *unit == 0).unwrap_or(name.len());
+    Ok((
+        String::from_utf16_lossy(&name[..length]),
+        description.AdapterLuid.into(),
+    ))
 }
 
 impl Transform {
-    /// Creates the transform, on the device `create_device` makes when given and possible, else
-    /// decoding on the CPU.
-    fn create(create_device: Option<CreateDevice>) -> windows::core::Result<Self> {
-        if let Some(create_device) = create_device {
-            match Self::create_with(Some(create_device)) {
+    /// Creates the transform, on the device `gpu` makes when given and possible (sharing pictures
+    /// when it asks to), else decoding on the CPU.
+    fn create(gpu: Option<GpuSetup>) -> windows::core::Result<Self> {
+        if let Some(gpu) = gpu {
+            match Self::create_with(Some(gpu)) {
                 Ok(transform) => return Ok(transform),
                 Err(error) => warn!(%error, "Unable to decode H.264 on the GPU, decoding on the CPU"),
             }
@@ -415,7 +533,7 @@ impl Transform {
         Self::create_with(None).map_err(|error| error.error.unwrap_or_else(windows::core::Error::empty))
     }
 
-    fn create_with(create_device: Option<CreateDevice>) -> Result<Self, SetupError> {
+    fn create_with(gpu: Option<GpuSetup>) -> Result<Self, SetupError> {
         // SAFETY: COM is initialized on the worker thread.
         let transform: IMFTransform = unsafe { CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER) }
             .map_err(SetupError::at("creating the transform"))?;
@@ -428,9 +546,17 @@ impl Transform {
         }
 
         // The device goes to the transform before the media types, so it negotiates them for DXVA.
-        let gpu = create_device
-            .map(|create_device| Gpu::attach(&transform, create_device))
-            .transpose()?;
+        let (gpu, shared) = match gpu {
+            Some(GpuSetup { create_device, share }) => {
+                let gpu = Gpu::attach(&transform, create_device)?;
+                let shared = share
+                    .map(|(limit, handles)| shared::SharedOutput::new(&gpu.device, gpu.luid, limit, handles))
+                    .transpose()
+                    .map_err(SetupError::at("preparing textures to share pictures in"))?;
+                (Some(gpu), shared)
+            }
+            None => (None, None),
+        };
 
         let configure = || -> windows::core::Result<OutputFormat> {
             // SAFETY: creates an empty media type.
@@ -452,6 +578,7 @@ impl Transform {
         let output = configure().map_err(SetupError::at("setting the media types"))?;
         debug!(
             hardware = gpu.is_some(),
+            shared = shared.is_some(),
             adapter = gpu.as_ref().map_or("", |gpu| gpu.adapter.as_str()),
             width = output.width,
             height = output.height,
@@ -460,15 +587,17 @@ impl Transform {
         Ok(Self {
             transform,
             gpu,
+            shared,
             noticed_cpu_output: false,
+            noticed_full_pool: false,
             output,
             sample_time: 0,
             annex_b: Vec::new(),
         })
     }
 
-    fn decode(&mut self, data: &[u8]) -> DecoderResult<Picture> {
-        let result = self.decode_on_transform(data);
+    fn decode(&mut self, data: &[u8], want: Want) -> DecoderResult<Decoded> {
+        let result = self.decode_on_transform(data, want);
         if result.is_err()
             && let Some(gpu) = &self.gpu
             // SAFETY: valid device.
@@ -480,7 +609,7 @@ impl Transform {
         result
     }
 
-    fn decode_on_transform(&mut self, data: &[u8]) -> DecoderResult<Picture> {
+    fn decode_on_transform(&mut self, data: &[u8], want: Want) -> DecoderResult<Decoded> {
         let data = if is_avc_format(data) {
             avc_to_annex_b_into(data, &mut self.annex_b);
             core::mem::take(&mut self.annex_b)
@@ -506,9 +635,48 @@ impl Transform {
             Err(error) => return Err(DecoderError::new("the H.264 decoder rejected the sample", error)),
         }
         frames.extend(self.drain()?);
-        frames
+        // The last picture is the one this access unit carries; earlier ones are dropped unread.
+        let sample = frames
             .pop()
-            .ok_or_else(|| DecoderError::msg("the H.264 decoder returned no picture"))
+            .ok_or_else(|| DecoderError::msg("the H.264 decoder returned no picture"))?;
+        self.deliver(&sample, want)
+    }
+
+    /// The picture in `sample`, copied into a shared texture when `want` asks for one and the
+    /// pool has room, otherwise into system memory.
+    fn deliver(&mut self, sample: &IMFSample, want: Want) -> DecoderResult<Decoded> {
+        if want == Want::Shared
+            && let Some(shared) = &mut self.shared
+        {
+            let surface = gpu_surface(sample)
+                .and_then(|surface| surface.map(|(_, surface)| sample_texture(&surface)).transpose())
+                .map_err(|error| DecoderError::new("failed to find the H.264 picture's texture", error))?;
+            if let Some((texture, subresource)) = surface {
+                let copied = shared
+                    .copy(&texture, subresource, self.output.width, self.output.height)
+                    .map_err(|error| {
+                        DecoderError::new("failed to copy the H.264 picture to a shared texture", error)
+                    })?;
+                if let Some(picture) = copied {
+                    return Ok(Decoded::Shared(picture));
+                }
+                if !self.noticed_full_pool {
+                    self.noticed_full_pool = true;
+                    warn!(
+                        "Every shared H.264 texture is still in use; pictures are copied to memory until one is free"
+                    );
+                }
+                debug!("Shared H.264 textures all in use; picture copied to memory");
+            }
+        }
+        let picture = self
+            .read_picture(sample)
+            .map_err(|error| DecoderError::new("failed to read an H.264 picture", error))?;
+        if self.gpu.is_some() && !picture.from_gpu && !self.noticed_cpu_output {
+            self.noticed_cpu_output = true;
+            warn!("The H.264 decoder given a GPU returned a picture in system memory");
+        }
+        Ok(Decoded::Memory(picture))
     }
 
     fn flush(&mut self) {
@@ -528,8 +696,8 @@ impl Transform {
         Ok(sample)
     }
 
-    /// Returns the pictures the transform has ready.
-    fn drain(&mut self) -> DecoderResult<Vec<Picture>> {
+    /// Returns the samples of the pictures the transform has ready.
+    fn drain(&mut self) -> DecoderResult<Vec<IMFSample>> {
         let mut frames = Vec::new();
         loop {
             // SAFETY: valid transform.
@@ -567,29 +735,16 @@ impl Transform {
                 }
                 Err(error) => return Err(DecoderError::new("the H.264 decoder failed", error)),
             }
-            let Some(picture) = picture else {
-                continue;
-            };
-            let picture = self
-                .read_picture(&picture)
-                .map_err(|error| DecoderError::new("failed to read an H.264 picture", error))?;
-            if self.gpu.is_some() && !picture.from_gpu && !self.noticed_cpu_output {
-                self.noticed_cpu_output = true;
-                warn!("The H.264 decoder given a GPU returned a picture in system memory");
+            if let Some(picture) = picture {
+                frames.push(picture);
             }
-            frames.push(picture);
         }
     }
 
     /// Copies the picture in `sample` to system memory.
     fn read_picture(&self, sample: &IMFSample) -> windows::core::Result<Picture> {
-        // SAFETY: valid sample.
-        if unsafe { sample.GetBufferCount() }? == 1 {
-            // SAFETY: valid sample with one buffer.
-            let buffer = unsafe { sample.GetBufferByIndex(0) }?;
-            if let Ok(surface) = buffer.cast::<IMFDXGIBuffer>() {
-                return read_gpu_picture(&buffer, &surface, self.output);
-            }
+        if let Some((buffer, surface)) = gpu_surface(sample)? {
+            return read_gpu_picture(&buffer, &surface, self.output);
         }
         Ok(Picture {
             pixels: sample_bytes(sample)?,
@@ -597,6 +752,29 @@ impl Transform {
             from_gpu: false,
         })
     }
+}
+
+/// The buffer of `sample` and its texture, when the picture is in GPU memory.
+fn gpu_surface(sample: &IMFSample) -> windows::core::Result<Option<(IMFMediaBuffer, IMFDXGIBuffer)>> {
+    // SAFETY: valid sample.
+    if unsafe { sample.GetBufferCount() }? != 1 {
+        return Ok(None);
+    }
+    // SAFETY: valid sample with one buffer.
+    let buffer = unsafe { sample.GetBufferByIndex(0) }?;
+    Ok(buffer.cast::<IMFDXGIBuffer>().ok().map(|surface| (buffer, surface)))
+}
+
+/// The texture behind `surface` and the subresource holding the picture.
+fn sample_texture(surface: &IMFDXGIBuffer) -> windows::core::Result<(ID3D11Texture2D, u32)> {
+    let mut texture = core::ptr::null_mut();
+    // SAFETY: valid buffer; on success `texture` holds a referenced `ID3D11Texture2D`.
+    unsafe { surface.GetResource(&ID3D11Texture2D::IID, &mut texture) }?;
+    // SAFETY: `texture` is an owned reference to the interface asked for above.
+    let texture = unsafe { ID3D11Texture2D::from_raw(texture) };
+    // SAFETY: valid buffer.
+    let subresource = unsafe { surface.GetSubresourceIndex() }?;
+    Ok((texture, subresource))
 }
 
 /// Copies an NV12 picture in a texture to system memory, keeping the rows' pitch.
@@ -609,11 +787,7 @@ fn read_gpu_picture(
     surface: &IMFDXGIBuffer,
     format: OutputFormat,
 ) -> windows::core::Result<Picture> {
-    let mut texture = core::ptr::null_mut();
-    // SAFETY: valid buffer; on success `texture` holds a referenced `ID3D11Texture2D`.
-    unsafe { surface.GetResource(&ID3D11Texture2D::IID, &mut texture) }?;
-    // SAFETY: `texture` is an owned reference to the interface asked for above.
-    let texture = unsafe { ID3D11Texture2D::from_raw(texture) };
+    let (texture, _) = sample_texture(surface)?;
     let mut description = D3D11_TEXTURE2D_DESC::default();
     // SAFETY: valid texture; the out pointer is a valid local.
     unsafe { texture.GetDesc(&mut description) };
@@ -708,14 +882,38 @@ fn memory_sample(data: &[u8]) -> windows::core::Result<IMFSample> {
     Ok(sample)
 }
 
-/// Creates a Direct3D 11 device on the default hardware adapter, able to decode video.
-fn create_hardware_device() -> windows::core::Result<ID3D11Device> {
+/// Creates the device on the adapter with `luid`, or the default hardware adapter when `None`.
+fn device_creator(luid: Option<AdapterLuid>) -> CreateDevice {
+    Box::new(move || match luid {
+        None => video_device(None, D3D_DRIVER_TYPE_HARDWARE),
+        Some(luid) => video_device(Some(&adapter_with(luid)?), D3D_DRIVER_TYPE_UNKNOWN),
+    })
+}
+
+/// The adapter with `luid`.
+fn adapter_with(luid: AdapterLuid) -> windows::core::Result<IDXGIAdapter> {
+    // SAFETY: creates a factory; no preconditions.
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }?;
+    for index in 0u32.. {
+        // SAFETY: valid factory; enumeration ends with `DXGI_ERROR_NOT_FOUND`, returned as is.
+        let adapter = unsafe { factory.EnumAdapters1(index) }?;
+        // SAFETY: valid adapter.
+        if AdapterLuid::from(unsafe { adapter.GetDesc1() }?.AdapterLuid) == luid {
+            return adapter.cast();
+        }
+    }
+    Err(E_FAIL.into())
+}
+
+/// Creates a Direct3D 11 device able to decode video, on `adapter` (with driver type
+/// `D3D_DRIVER_TYPE_UNKNOWN`) or on the default adapter of `driver`.
+fn video_device(adapter: Option<&IDXGIAdapter>, driver: D3D_DRIVER_TYPE) -> windows::core::Result<ID3D11Device> {
     let mut device = None;
-    // SAFETY: the out pointer is a valid local.
+    // SAFETY: the adapter, if any, is valid; the out pointer is a valid local.
     unsafe {
         D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
+            adapter,
+            driver,
             HMODULE::default(),
             D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
             None,
@@ -822,15 +1020,47 @@ fn flag_bits(flag: i32) -> u32 {
     u32::from_ne_bytes(flag.to_ne_bytes())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 mod test_stream;
+
+/// H.264 test streams, for tests of code that consumes this crate's pictures.
+#[cfg(feature = "test-support")]
+pub mod test_support {
+    use ironrdp_egfx::decode::{DecoderError, DecoderResult};
+
+    use super::MediaFoundationThread;
+
+    /// Encodes `frames` pictures of `width` x `height` pixels (even sizes) with the H.264 encoder
+    /// transform shipped with Windows, baseline profile, one Annex B access unit each.
+    ///
+    /// Even and odd pictures show two different moving patterns, like the two views of AVC444 in
+    /// one stream; [`test_picture`] returns them. Starts COM for the multithreaded apartment and
+    /// Media Foundation on the calling thread while it runs.
+    pub fn encode_test_stream(width: u32, height: u32, frames: usize) -> DecoderResult<Vec<Vec<u8>>> {
+        let _media_foundation = MediaFoundationThread::initialize()
+            .map_err(|error| DecoderError::new("failed to start Media Foundation", error))?;
+        super::test_stream::encode(width, height, frames)
+            .map_err(|error| DecoderError::new("failed to encode the H.264 test stream", error))
+    }
+
+    /// Picture `index` of [`encode_test_stream`]'s stream, before encoding: tightly packed NV12.
+    pub fn test_picture(width: u32, height: u32, index: usize) -> Vec<u8> {
+        super::test_stream::nv12_pattern(width, height, index)
+    }
+}
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::os::windows::io::AsRawHandle as _;
     use std::time::Instant;
 
-    use windows::Win32::Foundation::E_FAIL;
-    use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_WARP};
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_STAGING, ID3D11Device1,
+        ID3D11Device5, ID3D11DeviceContext4, ID3D11Fence,
+    };
 
     use super::*;
 
@@ -842,26 +1072,11 @@ mod tests {
 
     fn stream(width: u32, height: u32, frames: usize) -> Vec<Vec<u8>> {
         let _media_foundation = MediaFoundationThread::initialize().expect("Media Foundation");
-        test_stream::encode(width, height, frames)
+        test_stream::encode(width, height, frames).expect("test stream")
     }
 
     fn device(driver: D3D_DRIVER_TYPE) -> windows::core::Result<ID3D11Device> {
-        let mut device = None;
-        // SAFETY: the out pointer is a valid local.
-        unsafe {
-            D3D11CreateDevice(
-                None,
-                driver,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                None,
-            )
-        }?;
-        device.ok_or_else(windows::core::Error::empty)
+        video_device(None, driver)
     }
 
     /// Whether this machine's GPU decodes H.264, found without the code under test.
@@ -881,12 +1096,157 @@ mod tests {
     fn hardware_decoder() -> MediaFoundationH264Decoder {
         let options = MediaFoundationOptions {
             hardware: HardwareDecode::Auto,
+            ..Default::default()
         };
         MediaFoundationH264Decoder::with_options(YuvMatrix::Bt709Full, options).expect("hardware decoder")
     }
 
+    fn sharing_options(adapter: Option<AdapterLuid>) -> MediaFoundationOptions {
+        MediaFoundationOptions {
+            hardware: HardwareDecode::Auto,
+            output: PictureOutput::SharedTexture,
+            adapter,
+        }
+    }
+
+    /// A decoder sharing pictures through at most `limit` textures, and the count of its handles.
+    fn sharing_decoder(
+        adapter: Option<AdapterLuid>,
+        limit: usize,
+    ) -> (MediaFoundationH264Decoder, shared::HandleCount) {
+        let handles = shared::HandleCount::default();
+        let decoder = MediaFoundationH264Decoder::with_share(
+            YuvMatrix::Bt709Full,
+            sharing_options(adapter),
+            (limit, handles.clone()),
+        )
+        .expect("sharing decoder");
+        (decoder, handles)
+    }
+
+    fn cpu_decoder() -> MediaFoundationH264Decoder {
+        let decoder = MediaFoundationH264Decoder::new(YuvMatrix::Bt709Full).expect("software decoder");
+        assert!(!decoder.uses_hardware());
+        decoder
+    }
+
+    /// The LUID of the default hardware adapter, found without the code under test.
+    fn default_adapter() -> AdapterLuid {
+        let device = device(D3D_DRIVER_TYPE_HARDWARE).expect("hardware device");
+        let dxgi: IDXGIDevice = device.cast().expect("DXGI device");
+        // SAFETY: valid DXGI device.
+        let adapter = unsafe { dxgi.GetAdapter() }.expect("adapter");
+        // SAFETY: valid adapter.
+        unsafe { adapter.GetDesc() }
+            .expect("adapter description")
+            .AdapterLuid
+            .into()
+    }
+
     fn planes(picture: &Picture) -> Yuv420Frame {
         nv12_to_yuv420(&picture.pixels, picture.format).expect("YUV planes")
+    }
+
+    fn shared(picture: DecodedPicture) -> SharedNv12Picture {
+        match picture {
+            DecodedPicture::Opaque(picture) => *picture
+                .into_handle()
+                .downcast::<SharedNv12Picture>()
+                .expect("a shared NV12 picture"),
+            other => panic!("expected a shared picture, got {other:?}"),
+        }
+    }
+
+    fn yuv(picture: DecodedPicture) -> Yuv420Frame {
+        match picture {
+            DecodedPicture::Yuv420(planes) => planes,
+            other => panic!("expected YUV planes, got {other:?}"),
+        }
+    }
+
+    /// A second, independent Direct3D 11 device that opens shared pictures, waits for their fence
+    /// on its GPU and copies them to memory: what a consumer does, without the code under test.
+    struct Reader {
+        device: ID3D11Device,
+        context: ID3D11DeviceContext4,
+        textures: HashMap<u64, ID3D11Texture2D>,
+        fences: HashMap<u64, ID3D11Fence>,
+    }
+
+    impl Reader {
+        fn on(luid: AdapterLuid) -> Self {
+            let adapter = adapter_with(luid).expect("the decoder's adapter");
+            let device = video_device(Some(&adapter), D3D_DRIVER_TYPE_UNKNOWN).expect("second device");
+            // SAFETY: valid device.
+            let context = unsafe { device.GetImmediateContext() }.expect("context");
+            Self {
+                context: context.cast().expect("ID3D11DeviceContext4"),
+                device,
+                textures: HashMap::new(),
+                fences: HashMap::new(),
+            }
+        }
+
+        fn read(&mut self, picture: &SharedNv12Picture) -> Yuv420Frame {
+            let device1: ID3D11Device1 = self.device.cast().expect("ID3D11Device1");
+            let device5: ID3D11Device5 = self.device.cast().expect("ID3D11Device5");
+            let texture = self.textures.entry(picture.texture_id()).or_insert_with(|| {
+                let handle = HANDLE(picture.texture_handle().as_raw_handle());
+                // SAFETY: valid device; the handle is an open shared NT handle of an NV12 texture.
+                unsafe { device1.OpenSharedResource1(handle) }.expect("open the shared texture")
+            });
+            let fence = self.fences.entry(picture.fence_id()).or_insert_with(|| {
+                let handle = HANDLE(picture.fence_handle().as_raw_handle());
+                let mut fence = None;
+                // SAFETY: valid device; the handle is an open shared NT handle of a fence.
+                unsafe { device5.OpenSharedFence(handle, &mut fence) }.expect("open the shared fence");
+                fence.expect("fence")
+            });
+            let mut description = D3D11_TEXTURE2D_DESC::default();
+            // SAFETY: valid texture; the out pointer is a valid local.
+            unsafe { texture.GetDesc(&mut description) };
+            assert_eq!(description.Format, DXGI_FORMAT_NV12);
+            assert!(description.Width >= picture.width() && description.Height >= picture.height());
+            let staging_description = D3D11_TEXTURE2D_DESC {
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: flag_bits(D3D11_CPU_ACCESS_READ.0),
+                MiscFlags: 0,
+                ..description
+            };
+            let mut staging = None;
+            // SAFETY: valid device; the description and the out pointer are valid locals.
+            unsafe {
+                self.device
+                    .CreateTexture2D(&staging_description, None, Some(&mut staging))
+            }
+            .expect("staging");
+            let staging = staging.expect("staging texture");
+            // SAFETY: valid context and fence; the GPU waits for the decoder's copy.
+            unsafe { self.context.Wait(&*fence, picture.fence_value()) }.expect("wait for the fence");
+            // SAFETY: valid textures of the same size and format.
+            unsafe { self.context.CopyResource(&staging, &*texture) };
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            // SAFETY: valid staging texture; the out pointer is a valid local.
+            unsafe { self.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }.expect("map");
+            let pitch = usize::try_from(mapped.RowPitch).unwrap();
+            let rows = usize::try_from(description.Height).unwrap();
+            // NV12 maps as the luma rows of the whole texture, then the chroma rows.
+            let length = pitch * rows * 3 / 2;
+            // SAFETY: the mapped texture holds `length` readable bytes until `Unmap`.
+            let bytes = unsafe { core::slice::from_raw_parts(mapped.pData.cast::<u8>(), length) }.to_vec();
+            // SAFETY: balances the `Map` above.
+            unsafe { self.context.Unmap(&staging, 0) };
+            let luma_rows = usize::try_from(picture.height()).unwrap();
+            let mut nv12 = bytes[..pitch * luma_rows].to_vec();
+            nv12.extend_from_slice(&bytes[pitch * rows..][..pitch * luma_rows.div_ceil(2)]);
+            let format = OutputFormat {
+                width: picture.width(),
+                height: picture.height(),
+                stride: pitch,
+            };
+            nv12_to_yuv420(&nv12, format).expect("planes of the shared picture")
+        }
     }
 
     /// Calls `visit` with each pair of samples of the visible luma and chroma planes.
@@ -940,6 +1300,16 @@ mod tests {
         source
     }
 
+    /// The largest difference between `picture` and `reference` in the visible `width` x `height`.
+    fn visible_difference(picture: &Yuv420Frame, reference: &Yuv420Frame, (width, height): (u32, u32)) -> u8 {
+        assert_eq!(
+            (picture.width(), picture.height()),
+            (reference.width(), reference.height())
+        );
+        let visible = source(width, height, 0, reference);
+        max_difference(&crop(picture, &visible), &crop(reference, &visible))
+    }
+
     #[test]
     fn nv12_converts_with_both_matrices() {
         // A 2x2 picture with a 4-byte stride: limited-range white, then one chroma pair.
@@ -971,14 +1341,13 @@ mod tests {
             let units = stream(width, height, 12);
             let mut gpu = hardware_decoder();
             assert!(gpu.uses_hardware(), "the decoder did not set up hardware decoding");
-            let mut cpu = MediaFoundationH264Decoder::new(YuvMatrix::Bt709Full).expect("software decoder");
-            assert!(!cpu.uses_hardware());
+            let mut cpu = cpu_decoder();
 
             let mut max = 0;
             for (index, unit) in units.iter().enumerate() {
-                let gpu_picture = gpu.decode_picture(unit).expect("GPU decode");
+                let gpu_picture = gpu.decode_to_memory(unit).expect("GPU decode");
                 assert!(gpu_picture.from_gpu, "picture {index} did not come from GPU memory");
-                let cpu_picture = cpu.decode_picture(unit).expect("CPU decode");
+                let cpu_picture = cpu.decode_to_memory(unit).expect("CPU decode");
                 assert!(!cpu_picture.from_gpu);
                 let (gpu_planes, cpu_planes) = (planes(&gpu_picture), planes(&cpu_picture));
 
@@ -1018,7 +1387,7 @@ mod tests {
 
     fn gpu_picture_size(decoder: &mut MediaFoundationH264Decoder, unit: &[u8]) -> (u16, u16) {
         decoder.reset();
-        let planes = planes(&decoder.decode_picture(unit).expect("decode"));
+        let planes = planes(&decoder.decode_to_memory(unit).expect("decode"));
         (planes.width(), planes.height())
     }
 
@@ -1045,27 +1414,236 @@ mod tests {
         .expect("cropped planes")
     }
 
+    /// Pictures in shared textures, opened on a second device that waits for their fence, equal
+    /// the CPU decoder's for the same access unit in the visible area. Two consecutive pictures,
+    /// alternately of two contents like AVC444's views, are held at once, and the older one is
+    /// read again after the newer one is decoded: a texture still held is never written to.
+    #[expect(clippy::print_stderr, reason = "reports skips and measurements")]
+    #[test]
+    fn shared_pictures_opened_on_another_device_equal_the_cpus() {
+        if !gpu_decodes_h264() {
+            eprintln!("SKIPPED: no Direct3D 11 device here decodes H.264");
+            return;
+        }
+        let adapter = default_adapter();
+        for (width, height) in [(1920, 1080), (1366, 768)] {
+            let units = stream(width, height, 12);
+            let (mut gpu, _) = sharing_decoder(Some(adapter), shared::SHARED_TEXTURE_LIMIT);
+            assert!(gpu.uses_hardware() && gpu.supports_opaque_pictures());
+            let mut cpu = cpu_decoder();
+            let mut reader = Reader::on(adapter);
+            let mut previous: Option<(SharedNv12Picture, Yuv420Frame)> = None;
+            let mut max = 0;
+            let mut textures = std::collections::BTreeSet::new();
+            for (index, unit) in units.iter().enumerate() {
+                let picture = shared(gpu.decode_picture(unit).expect("shared decode"));
+                let expected = cpu.decode_yuv420(unit).expect("CPU decode");
+                assert_eq!(picture.adapter_luid(), adapter);
+                assert_eq!(
+                    (picture.width(), picture.height()),
+                    (u32::from(expected.width()), u32::from(expected.height())),
+                    "a shared picture has the size of the decoder's YUV pictures"
+                );
+                textures.insert(picture.texture_id());
+                let difference = visible_difference(&reader.read(&picture), &expected, (width, height));
+                max = max.max(difference);
+                assert_eq!(difference, 0, "{width}x{height} picture {index}");
+                if let Some((older, older_expected)) = previous.take() {
+                    assert_ne!(older.texture_id(), picture.texture_id(), "a held texture was reused");
+                    assert!(older.fence_value() < picture.fence_value());
+                    let again = visible_difference(&reader.read(&older), &older_expected, (width, height));
+                    assert_eq!(again, 0, "{width}x{height} picture {} changed while held", index - 1);
+                }
+                previous = Some((picture, expected));
+            }
+            // Held two at a time and released in order, the pictures need two textures.
+            assert_eq!(textures.len(), 2, "{textures:?}");
+            eprintln!(
+                "{width}x{height}: {} shared pictures equal the CPU's, largest difference {max}",
+                units.len()
+            );
+        }
+    }
+
+    /// With every texture held, the next picture comes as planes in memory, still the right one;
+    /// once a picture is dropped its texture takes the next.
+    #[expect(clippy::print_stderr, reason = "reports skips")]
+    #[test]
+    fn a_full_pool_gives_pictures_in_memory_until_a_texture_is_free() {
+        if !gpu_decodes_h264() {
+            eprintln!("SKIPPED: no Direct3D 11 device here decodes H.264");
+            return;
+        }
+        let (width, height) = (640, 480);
+        let units = stream(width, height, 6);
+        let (mut gpu, _) = sharing_decoder(None, 2);
+        let mut cpu = cpu_decoder();
+        let mut reader = Reader::on(default_adapter());
+        let expected: Vec<Yuv420Frame> = units
+            .iter()
+            .map(|unit| cpu.decode_yuv420(unit).expect("CPU decode"))
+            .collect();
+
+        let first = shared(gpu.decode_picture(&units[0]).expect("decode"));
+        let second = shared(gpu.decode_picture(&units[1]).expect("decode"));
+        let in_memory = yuv(gpu.decode_picture(&units[2]).expect("decode"));
+        assert_eq!(visible_difference(&in_memory, &expected[2], (width, height)), 0);
+        let also_in_memory = yuv(gpu.decode_picture(&units[3]).expect("decode"));
+        assert_eq!(visible_difference(&also_in_memory, &expected[3], (width, height)), 0);
+
+        let freed = first.texture_id();
+        drop(first);
+        let reused = shared(gpu.decode_picture(&units[4]).expect("decode"));
+        assert_eq!(reused.texture_id(), freed, "the freed texture takes the next picture");
+        assert_eq!(
+            visible_difference(&reader.read(&reused), &expected[4], (width, height)),
+            0
+        );
+        assert_eq!(
+            visible_difference(&reader.read(&second), &expected[1], (width, height)),
+            0
+        );
+    }
+
+    /// The NT handles stay open while a picture refers to them, also after the decoder is
+    /// dropped, and are closed with the last picture. The texture is first opened while the
+    /// decoder lives, as a consumer must (see `SharedNv12Picture`), and opened again after.
+    #[expect(clippy::print_stderr, reason = "reports skips")]
+    #[test]
+    fn handles_close_with_the_last_picture() {
+        if !gpu_decodes_h264() {
+            eprintln!("SKIPPED: no Direct3D 11 device here decodes H.264");
+            return;
+        }
+        let (width, height) = (320, 240);
+        let units = stream(width, height, 3);
+        let (mut gpu, handles) = sharing_decoder(None, shared::SHARED_TEXTURE_LIMIT);
+        assert_eq!(handles.get(), 1, "the fence's handle; the trial texture is gone");
+        let pictures: Vec<SharedNv12Picture> = units
+            .iter()
+            .map(|unit| shared(gpu.decode_picture(unit).expect("decode")))
+            .collect();
+        assert_eq!(handles.get(), 4, "the fence and three textures");
+        let mut cpu = cpu_decoder();
+        let expected = units
+            .iter()
+            .map(|unit| cpu.decode_yuv420(unit).expect("CPU decode"))
+            .last()
+            .expect("pictures");
+        let last = pictures.last().expect("pictures");
+        let before = visible_difference(&Reader::on(default_adapter()).read(last), &expected, (width, height));
+        drop(gpu);
+        assert_eq!(handles.get(), 4, "the pictures keep the handles");
+        let after = visible_difference(&Reader::on(default_adapter()).read(last), &expected, (width, height));
+        assert_eq!((before, after), (0, 0));
+
+        let clone = last.clone();
+        drop(pictures);
+        assert_eq!(handles.get(), 2, "a clone keeps its texture and the fence");
+        drop(clone);
+        assert_eq!(handles.get(), 0);
+
+        // A decoder dropped without pictures out closes everything too.
+        let (gpu, handles) = sharing_decoder(None, shared::SHARED_TEXTURE_LIMIT);
+        drop(gpu);
+        assert_eq!(handles.get(), 0);
+    }
+
+    #[test]
+    fn an_adapter_that_is_not_there_falls_back_to_the_cpu() {
+        let units = stream(320, 240, 3);
+        let missing = AdapterLuid {
+            low_part: u32::MAX,
+            high_part: i32::MAX,
+        };
+        let (mut decoder, handles) = sharing_decoder(Some(missing), shared::SHARED_TEXTURE_LIMIT);
+        assert!(!decoder.uses_hardware());
+        assert!(!decoder.supports_opaque_pictures());
+        for unit in &units {
+            yuv(decoder.decode_picture(unit).expect("decode"));
+        }
+        assert_eq!(handles.get(), 0);
+    }
+
+    /// Sharing falls back like [`HardwareDecode::Auto`]: to the CPU, with planes.
+    #[test]
+    fn sharing_without_a_device_falls_back_to_the_cpu() {
+        let units = stream(320, 240, 3);
+        let handles = shared::HandleCount::default();
+        let gpu = GpuSetup {
+            create_device: Box::new(|| Err(E_FAIL.into())),
+            share: Some((shared::SHARED_TEXTURE_LIMIT, handles.clone())),
+        };
+        let mut decoder = MediaFoundationH264Decoder::start(YuvMatrix::Bt709Full, Some(gpu)).expect("decoder");
+        assert!(!decoder.uses_hardware());
+        assert!(!decoder.supports_opaque_pictures());
+        for unit in &units {
+            yuv(decoder.decode_picture(unit).expect("decode"));
+        }
+        assert_eq!(handles.get(), 0);
+    }
+
+    /// The software rasterizer has no H.264 decoder, so it shares nothing either.
+    #[test]
+    fn sharing_on_a_device_without_h264_decoder_falls_back_to_the_cpu() {
+        let units = stream(320, 240, 3);
+        let gpu = GpuSetup {
+            create_device: Box::new(|| device(D3D_DRIVER_TYPE_WARP)),
+            share: Some((shared::SHARED_TEXTURE_LIMIT, shared::HandleCount::default())),
+        };
+        let mut decoder = MediaFoundationH264Decoder::start(YuvMatrix::Bt709Full, Some(gpu)).expect("decoder");
+        assert!(!decoder.supports_opaque_pictures());
+        for unit in &units {
+            yuv(decoder.decode_picture(unit).expect("decode"));
+        }
+    }
+
+    /// Without sharing, `decode_picture` returns planes, whatever the device.
+    #[test]
+    fn memory_output_returns_planes_from_decode_picture() {
+        let units = stream(320, 240, 2);
+        let mut decoder = MediaFoundationH264Decoder::with_options(
+            YuvMatrix::Bt709Full,
+            MediaFoundationOptions {
+                hardware: HardwareDecode::Auto,
+                ..Default::default()
+            },
+        )
+        .expect("decoder");
+        assert!(!decoder.supports_opaque_pictures());
+        for unit in &units {
+            yuv(decoder.decode_picture(unit).expect("decode"));
+        }
+    }
+
     #[test]
     fn hardware_off_decodes_on_the_cpu() {
         let units = stream(320, 240, 3);
+        // Sharing asked for, but without hardware it does not apply.
         let options = MediaFoundationOptions {
             hardware: HardwareDecode::Off,
+            output: PictureOutput::SharedTexture,
+            adapter: None,
         };
         let mut decoder = MediaFoundationH264Decoder::with_options(YuvMatrix::Bt709Full, options).expect("decoder");
         assert!(!decoder.uses_hardware());
+        assert!(!decoder.supports_opaque_pictures());
         for unit in &units {
-            assert!(!decoder.decode_picture(unit).expect("decode").from_gpu);
+            assert!(!decoder.decode_to_memory(unit).expect("decode").from_gpu);
         }
     }
 
     #[test]
     fn failed_device_creation_falls_back_to_the_cpu() {
         let units = stream(320, 240, 3);
-        let mut decoder =
-            MediaFoundationH264Decoder::start(YuvMatrix::Bt709Full, Some(|| Err(E_FAIL.into()))).expect("decoder");
+        let gpu = GpuSetup {
+            create_device: Box::new(|| Err(E_FAIL.into())),
+            share: None,
+        };
+        let mut decoder = MediaFoundationH264Decoder::start(YuvMatrix::Bt709Full, Some(gpu)).expect("decoder");
         assert!(!decoder.uses_hardware());
         for unit in &units {
-            assert!(!decoder.decode_picture(unit).expect("decode").from_gpu);
+            assert!(!decoder.decode_to_memory(unit).expect("decode").from_gpu);
         }
     }
 
@@ -1074,12 +1652,14 @@ mod tests {
     #[test]
     fn device_without_h264_decoder_falls_back_to_the_cpu() {
         let units = stream(320, 240, 3);
-        let mut decoder =
-            MediaFoundationH264Decoder::start(YuvMatrix::Bt709Full, Some(|| device(D3D_DRIVER_TYPE_WARP)))
-                .expect("decoder");
+        let gpu = GpuSetup {
+            create_device: Box::new(|| device(D3D_DRIVER_TYPE_WARP)),
+            share: None,
+        };
+        let mut decoder = MediaFoundationH264Decoder::start(YuvMatrix::Bt709Full, Some(gpu)).expect("decoder");
         assert!(!decoder.uses_hardware());
         for unit in &units {
-            assert!(!decoder.decode_picture(unit).expect("decode").from_gpu);
+            assert!(!decoder.decode_to_memory(unit).expect("decode").from_gpu);
         }
     }
 
@@ -1101,7 +1681,7 @@ mod tests {
             for (index, unit) in units.iter().enumerate() {
                 let start = Instant::now();
                 if index % 2 == 0 {
-                    decoder.decode_picture(unit).expect("decode");
+                    decoder.decode_to_memory(unit).expect("decode");
                 } else {
                     decoder.decode_yuv420(unit).expect("decode");
                 }
@@ -1114,7 +1694,7 @@ mod tests {
         };
         let mut gpu = hardware_decoder();
         assert!(gpu.uses_hardware());
-        let mut cpu = MediaFoundationH264Decoder::new(YuvMatrix::Bt709Full).expect("software decoder");
+        let mut cpu = cpu_decoder();
         // A first pass warms up both decoders.
         let _ = (median(&mut gpu), median(&mut cpu));
         gpu.reset();

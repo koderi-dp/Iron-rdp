@@ -15,6 +15,10 @@ categories.workspace = true
 [lib]
 doctest = false
 
+[features]
+# H.264 test streams from the Windows encoder, for tests of code that consumes the decoder's pictures.
+test-support = []
+
 [target.'cfg(windows)'.dependencies]
 ironrdp-egfx = { path = "../ironrdp-egfx", version = "0.5" } # public
 tracing = { version = "0.1", features = ["log"] }
@@ -25,6 +29,7 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Media_MediaFoundation",
+    "Win32_Security",
     "Win32_System_Com",
 ] }
 
