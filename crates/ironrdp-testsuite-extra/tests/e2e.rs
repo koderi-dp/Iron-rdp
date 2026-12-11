@@ -10755,3 +10755,500 @@ async fn logon_refusal_refuses_a_preempting_newcomer() {
         .expect("test timed out");
     assert_eq!(asked.load(Ordering::SeqCst), 2);
 }
+
+/// What a client's UDP bootstrap ends with: the outcome to report and, on success, the tunnel.
+type UdpAttemptOutput = (
+    connector::MultitransportResult,
+    Option<ironrdp_rdpeudp_tokio::UdpTransport>,
+);
+
+/// Client multitransport flags that ask for reliable UDP with Soft-Sync, as the multitransport server offers.
+fn udp_client_config() -> connector::Config {
+    connector::Config {
+        multitransport_flags: Some(
+            gcc::MultiTransportFlags::TRANSPORT_TYPE_UDP_FECR | gcc::MultiTransportFlags::SOFT_SYNC_TCP_TO_UDP,
+        ),
+        ..default_client_config()
+    }
+}
+
+/// A UDP bootstrap towards `peer` that gives up after `handshake_timeout` without an answer.
+async fn udp_attempt(
+    request: pdu::rdp::multitransport::MultitransportRequestPdu,
+    peer: SocketAddr,
+    handshake_timeout: Duration,
+) -> UdpAttemptOutput {
+    let mut config = ironrdp_rdpeudp_tokio::UdpTransportConfig::new(
+        peer,
+        "localhost".into(),
+        ironrdp_rdpemt::TunnelConfig {
+            request_id: request.request_id,
+            security_cookie: request.security_cookie,
+        },
+    );
+    config.handshake_timeout = handshake_timeout;
+    config.tls = ironrdp_rdpeudp_tokio::UdpTlsConfig::new("localhost".into());
+    match ironrdp_rdpeudp_tokio::connect_udp(config).await {
+        Ok(transport) => (connector::MultitransportResult::Success, Some(transport)),
+        Err(_) => (
+            connector::MultitransportResult::Failure(pdu::rdp::multitransport::MultitransportResponsePdu::E_ABORT),
+            None,
+        ),
+    }
+}
+
+/// Whether the server still holds the UDP socket it waits for the client's handshake on.
+fn server_waits_on_udp(udp_addr: SocketAddr) -> bool {
+    std::net::UdpSocket::bind(udp_addr).is_err()
+}
+
+/// A server that offers UDP whose datagrams never get an answer, as behind a firewall that drops them, must not delay
+/// the connection: with the concurrent mode the UDP bootstrap runs alongside the rest of the connection sequence, and
+/// its failure is reported once it gives up ([MS-RDPBCGR] 3.2.5.15.1).
+///
+/// The connection is timed against one to the same server that asks for no UDP at all.
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/f2f1a080-f2ea-4317-a4aa-be26bde8b628
+#[tokio::test]
+async fn an_unanswered_udp_bootstrap_does_not_delay_the_connection() {
+    let (mut server, udp_addr, _display_tx) = multitransport_server(None);
+    let ev = server.event_sender().clone();
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async move {
+            let server = tokio::task::spawn_local(async move {
+                server.run().await.unwrap();
+            });
+
+            let client = tokio::task::spawn_local(async move {
+                let server_addr = local_addr_of(&ev).await;
+
+                let started = Instant::now();
+                let (upgraded, connector, mut framed, server_public_key) =
+                    connect_to_finalize(server_addr, default_client_config(), None).await;
+                ironrdp_async::connect_finalize(
+                    upgraded,
+                    connector,
+                    &mut framed,
+                    &mut ironrdp_tokio::reqwest::ReqwestNetworkClient::new(),
+                    "localhost".into(),
+                    server_public_key,
+                    None,
+                )
+                .await
+                .and_then(connector::ConnectionOutcome::into_connected)
+                .expect("finalize the connection without UDP");
+                let without_udp = started.elapsed();
+                drop(framed);
+
+                // Bound and never read: every datagram sent to it goes unanswered.
+                let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let silent_addr = silent.local_addr().unwrap();
+
+                let started = Instant::now();
+                let (upgraded, connector, mut framed, server_public_key) =
+                    connect_to_finalize(server_addr, udp_client_config(), None).await;
+                let (outcome, mut multitransport) = ironrdp_async::connect_finalize_with_concurrent_multitransport(
+                    upgraded,
+                    connector,
+                    &mut framed,
+                    &mut ironrdp_tokio::reqwest::ReqwestNetworkClient::new(),
+                    "localhost".into(),
+                    server_public_key,
+                    None,
+                    |request, soft_sync| {
+                        assert!(soft_sync, "both peers advertised SOFT_SYNC_TCP_TO_UDP");
+                        ironrdp_async::MultitransportStart::Concurrent(udp_attempt(
+                            request,
+                            silent_addr,
+                            Duration::from_secs(3),
+                        ))
+                    },
+                )
+                .await
+                .expect("finalize the connection with a UDP offer");
+                let with_udp = started.elapsed();
+                outcome.into_connected().expect("connected");
+
+                assert!(
+                    with_udp < without_udp + Duration::from_secs(1),
+                    "an unanswered UDP bootstrap delayed the connection: {with_udp:?} against {without_udp:?} without UDP"
+                );
+                assert!(multitransport.finished.is_empty(), "nothing answered the UDP bootstrap yet");
+                let ironrdp_async::PendingMultitransport { deferred, attempt } =
+                    multitransport.pending.pop().expect("the UDP bootstrap is still running");
+                assert!(multitransport.pending.is_empty());
+
+                let mut datagram = [0u8; 2048];
+                tokio::time::timeout(Duration::from_secs(2), silent.recv_from(&mut datagram))
+                    .await
+                    .expect("the bootstrap sends its SYN to the unanswering peer")
+                    .unwrap();
+                assert!(
+                    server_waits_on_udp(udp_addr),
+                    "the server waits for a UDP handshake until the client reports the failure"
+                );
+
+                let (result, transport) = attempt.await;
+                assert!(transport.is_none());
+                assert_eq!(
+                    result,
+                    connector::MultitransportResult::Failure(
+                        pdu::rdp::multitransport::MultitransportResponsePdu::E_ABORT
+                    )
+                );
+                ironrdp_async::report_multitransport(&mut framed, &deferred, &result)
+                    .await
+                    .expect("report the failure");
+
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while server_waits_on_udp(udp_addr) {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                })
+                .await
+                .expect("the server read the failure response and stopped waiting for a UDP handshake");
+
+            });
+
+            // The server ends with the test: a Quit sent while it serves a connection ends only that connection.
+            client.await.expect("client");
+            server.abort();
+        })
+        .await;
+}
+
+/// A UDP bootstrap that fails before the connection sequence is over is reported during it, and the connection
+/// completes on TCP.
+#[tokio::test]
+async fn a_udp_bootstrap_failing_during_the_connection_is_reported_during_it() {
+    let (mut server, udp_addr, _display_tx) = multitransport_server(None);
+    let ev = server.event_sender().clone();
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async move {
+            let server = tokio::task::spawn_local(async move {
+                server.run().await.unwrap();
+            });
+
+            let client = tokio::task::spawn_local(async move {
+                let server_addr = local_addr_of(&ev).await;
+                let (upgraded, connector, mut framed, server_public_key) =
+                    connect_to_finalize(server_addr, udp_client_config(), None).await;
+                let (outcome, multitransport) = ironrdp_async::connect_finalize_with_concurrent_multitransport(
+                    upgraded,
+                    connector,
+                    &mut framed,
+                    &mut ironrdp_tokio::reqwest::ReqwestNetworkClient::new(),
+                    "localhost".into(),
+                    server_public_key,
+                    None,
+                    |_, _| {
+                        ironrdp_async::MultitransportStart::Concurrent(async {
+                            (
+                                connector::MultitransportResult::Failure(
+                                    pdu::rdp::multitransport::MultitransportResponsePdu::E_ABORT,
+                                ),
+                                "no tunnel",
+                            )
+                        })
+                    },
+                )
+                .await
+                .expect("finalize the connection");
+                outcome.into_connected().expect("connected");
+
+                assert!(multitransport.pending.is_empty());
+                let [finished] = multitransport.finished.as_slice() else {
+                    panic!("one attempt finished during the connection sequence");
+                };
+                assert_eq!(finished.output, "no tunnel");
+
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while server_waits_on_udp(udp_addr) {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                })
+                .await
+                .expect("the server read the failure response and stopped waiting for a UDP handshake");
+            });
+
+            // The server ends with the test: a Quit sent while it serves a connection ends only that connection.
+            client.await.expect("client");
+            server.abort();
+        })
+        .await;
+}
+
+/// With the concurrent mode a UDP tunnel that comes up after the connection sequence still carries dynamic channels:
+/// the client reports the success then, the server sends its Soft-Sync Request ([MS-RDPEDYC] 3.1.5.3), and EGFX,
+/// opened over TCP meanwhile, moves onto the tunnel.
+///
+/// [MS-RDPEDYC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedyc/61849668-de21-4668-8478-3f3c10c6c992
+#[tokio::test]
+async fn a_udp_tunnel_set_up_after_the_connection_carries_egfx() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .try_init();
+
+    let (caps_tx, mut caps_rx) = mpsc::unbounded_channel();
+    let (mut server, udp_addr, _display_tx) = multitransport_server(Some(TestGfxFactory { caps_tx }));
+    let ev = server.event_sender().clone();
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async move {
+            let server = tokio::task::spawn_local(async move {
+                server.run().await.unwrap();
+            });
+
+            let client = tokio::task::spawn_local(async move {
+                let server_addr = local_addr_of(&ev).await;
+                let egfx = TestEgfxClient::default();
+                let egfx_channel = Arc::clone(&egfx.channel_id);
+                let egfx_received = Arc::clone(&egfx.received);
+                let client_config = connector::Config {
+                    support_dyn_vc_gfx_protocol: true,
+                    ..udp_client_config()
+                };
+                let (upgraded, connector, mut framed, server_public_key) =
+                    connect_to_finalize(server_addr, client_config, Some(egfx)).await;
+
+                // The bootstrap starts only once the connection sequence is over, so it is still running then.
+                let (start_tx, start_rx) = oneshot::channel::<()>();
+                let mut start_rx = Some(start_rx);
+                let (outcome, mut multitransport) = ironrdp_async::connect_finalize_with_concurrent_multitransport(
+                    upgraded,
+                    connector,
+                    &mut framed,
+                    &mut ironrdp_tokio::reqwest::ReqwestNetworkClient::new(),
+                    "localhost".into(),
+                    server_public_key,
+                    None,
+                    |request, _| {
+                        let start_rx = start_rx.take().expect("one request");
+                        ironrdp_async::MultitransportStart::Concurrent(async move {
+                            start_rx.await.expect("started");
+                            let mut bootstrap = ironrdp_rdpeudp_tokio::MultitransportBootstrap::new(request);
+                            bootstrap
+                                .connect(
+                                    udp_addr,
+                                    "localhost".into(),
+                                    ironrdp_rdpeudp::ConnectionConfig::default(),
+                                    ironrdp_rdpeudp_tokio::UdpTlsConfig::new("localhost".into()),
+                                )
+                                .await
+                                .expect("UDP tunnel handshake");
+                            (connector::MultitransportResult::Success, bootstrap.take_transport())
+                        })
+                    },
+                )
+                .await
+                .expect("finalize the connection");
+                let connection_result = outcome.into_connected().expect("connected");
+                let ironrdp_async::PendingMultitransport { deferred, mut attempt } =
+                    multitransport.pending.pop().expect("the UDP bootstrap is still running");
+
+                let mut stage = ActiveStageBuilder {
+                    static_channels: connection_result.static_channels,
+                    user_channel_id: connection_result.user_channel_id,
+                    io_channel_id: connection_result.io_channel_id,
+                    message_channel_id: connection_result.message_channel_id,
+                    share_id: connection_result.share_id,
+                    compression_type: connection_result.compression_type,
+                    enable_server_pointer: connection_result.enable_server_pointer,
+                    pointer_software_rendering: connection_result.pointer_software_rendering,
+                }
+                .build();
+                let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+
+                // EGFX opens over TCP while there is no tunnel.
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        tokio::select! {
+                            caps = caps_rx.recv() => {
+                                caps.expect("capabilities reached the EGFX handler");
+                                break;
+                            }
+                            pdu = framed.read_pdu() => {
+                                let (action, frame) = pdu.expect("read PDU");
+                                for output in stage.process(&mut image, action, &frame, None).expect("stage process") {
+                                    if let ActiveStageOutput::ResponseFrame(frame) = output {
+                                        framed.write_all(&frame).await.expect("write response frame");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                })
+                .await
+                .expect("the server opened the EGFX channel");
+                let egfx_channel_id = egfx_channel
+                    .lock()
+                    .unwrap()
+                    .expect("the client opened the EGFX channel");
+
+                // The tunnel comes up mid-session; the active session reports it as the connection sequence would.
+                start_tx.send(()).unwrap();
+                let (result, transport) = tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        tokio::select! {
+                            finished = &mut attempt => break finished,
+                            pdu = framed.read_pdu() => {
+                                let (action, frame) = pdu.expect("read PDU");
+                                for output in stage.process(&mut image, action, &frame, None).expect("stage process") {
+                                    if let ActiveStageOutput::ResponseFrame(frame) = output {
+                                        framed.write_all(&frame).await.expect("write response frame");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                })
+                .await
+                .expect("the UDP tunnel came up");
+                let mut tunnel = transport.expect("a successful bootstrap yields the tunnel");
+                stage.enable_reliable_udp_dvc_tunnel().expect("DRDYNVC is present");
+                ironrdp_async::report_multitransport(&mut framed, &deferred, &result)
+                    .await
+                    .expect("report the success");
+
+                // The server moves EGFX when it next has data for it after reading the success, which may come
+                // after a batch it sends over TCP still; so send batches until one comes over the tunnel.
+                let mut tunneled = 0usize;
+                for attempt in 0..5 {
+                    let batch = format!("egfx batch {attempt} after the tunnel came up").into_bytes();
+                    let messages = ironrdp_dvc::encode_dvc_messages(
+                        egfx_channel_id,
+                        vec![Box::new(RawDvcPayload(batch.clone()))],
+                        ironrdp::svc::ChannelFlags::empty(),
+                    )
+                    .expect("encode EGFX batch");
+                    ev.send(ServerEvent::Egfx(ironrdp_server::EgfxServerMessage::SendMessages {
+                        messages,
+                    }))
+                    .unwrap();
+
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        while !egfx_received.lock().unwrap().contains(&batch) {
+                            tokio::select! {
+                                payload = tunnel.recv() => {
+                                    let payload = payload.expect("tunnel open");
+                                    tunneled += 1;
+                                    stage
+                                        .process_dvc_tunnel(&mut image, ironrdp_dvc::pdu::SoftSyncTunnelType::RELIABLE_UDP, &payload)
+                                        .expect("DVC data for the tunneled channel");
+                                }
+                                pdu = framed.read_pdu() => {
+                                    let (action, frame) = pdu.expect("read PDU");
+                                    for output in stage.process(&mut image, action, &frame, None).expect("stage process") {
+                                        if let ActiveStageOutput::ResponseFrame(frame) = output {
+                                            framed.write_all(&frame).await.expect("write response frame");
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    })
+                    .await
+                    .expect("the EGFX batch arrived");
+                    if tunneled > 0 {
+                        break;
+                    }
+                }
+                assert!(tunneled > 0, "EGFX data came over the tunnel");
+                assert_eq!(
+                    stage.dvc_tunnel_for_channel(egfx_channel_id),
+                    Some(ironrdp_dvc::pdu::SoftSyncTunnelType::RELIABLE_UDP),
+                    "EGFX moved onto the tunnel"
+                );
+
+            });
+
+            // The server ends with the test: a Quit sent while it serves a connection ends only that connection.
+            client.await.expect("client");
+            server.abort();
+        })
+        .await;
+}
+
+/// A session that ends while its UDP bootstrap is still running ends the bootstrap with it: dropping what the
+/// connection sequence handed back stops the handshake, so nothing keeps sending from the client's UDP socket.
+#[tokio::test]
+async fn ending_the_session_stops_a_running_udp_bootstrap() {
+    let (mut server, _udp_addr, _display_tx) = multitransport_server(None);
+    let ev = server.event_sender().clone();
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async move {
+            let server = tokio::task::spawn_local(async move {
+                server.run().await.unwrap();
+            });
+
+            let client = tokio::task::spawn_local(async move {
+                let server_addr = local_addr_of(&ev).await;
+                let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let silent_addr = silent.local_addr().unwrap();
+
+                let (upgraded, connector, mut framed, server_public_key) =
+                    connect_to_finalize(server_addr, udp_client_config(), None).await;
+                let (outcome, mut multitransport) = ironrdp_async::connect_finalize_with_concurrent_multitransport(
+                    upgraded,
+                    connector,
+                    &mut framed,
+                    &mut ironrdp_tokio::reqwest::ReqwestNetworkClient::new(),
+                    "localhost".into(),
+                    server_public_key,
+                    None,
+                    |request, _| {
+                        ironrdp_async::MultitransportStart::Concurrent(udp_attempt(
+                            request,
+                            silent_addr,
+                            Duration::from_secs(30),
+                        ))
+                    },
+                )
+                .await
+                .expect("finalize the connection");
+                outcome.into_connected().expect("connected");
+                let mut attempt = multitransport
+                    .pending
+                    .pop()
+                    .expect("the UDP bootstrap is still running")
+                    .attempt;
+
+                // The bootstrap runs while something polls it, as the active session does, until it has sent a datagram.
+                let mut datagram = [0u8; 2048];
+                tokio::select! {
+                    _ = &mut attempt => panic!("the bootstrap ended without an answer before its timeout"),
+                    received = silent.recv_from(&mut datagram) => {
+                        received.unwrap();
+                    }
+                }
+
+                // The session ends: everything it held goes, the running bootstrap included.
+                drop(attempt);
+                drop(multitransport);
+                drop(framed);
+                // Let the runtime cancel the bootstrap's tasks, then forget what they sent before.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                while silent.try_recv_from(&mut datagram).is_ok() {}
+
+                // Unstopped, the bootstrap retransmits its SYN after the initial retransmission timeout of one second.
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(3), silent.recv_from(&mut datagram))
+                        .await
+                        .is_err(),
+                    "the bootstrap kept sending after the session ended"
+                );
+            });
+
+            // The server ends with the test: a Quit sent while it serves a connection ends only that connection.
+            client.await.expect("client");
+            server.abort();
+        })
+        .await;
+}

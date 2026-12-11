@@ -157,6 +157,8 @@ pub struct Config {
     pub(crate) udp_transport_enabled: bool,
     #[cfg(feature = "udp")]
     pub(crate) udp_offer_version: UdpVersion,
+    #[cfg(feature = "udp")]
+    pub(crate) concurrent_udp_bootstrap: bool,
     pub(crate) certificate_validation: ironrdp_tls::CertificateValidation,
     pub(crate) certificate_validation_callback: Option<ironrdp_tls::CertificateValidationCallback>,
     #[cfg(feature = "entra-auth")]
@@ -253,6 +255,14 @@ impl Config {
     #[cfg(feature = "udp")]
     pub fn udp_offer_version(&self) -> UdpVersion {
         self.udp_offer_version
+    }
+
+    /// Whether the UDP bootstrap runs alongside the connection instead of holding it up.
+    ///
+    /// See [`ConfigBuilder::with_concurrent_udp_bootstrap`].
+    #[cfg(feature = "udp")]
+    pub fn concurrent_udp_bootstrap(&self) -> bool {
+        self.concurrent_udp_bootstrap
     }
 
     /// TLS peer-certificate validation policy.
@@ -411,6 +421,8 @@ impl fmt::Debug for Config {
         s.field("udp_transport_enabled", &self.udp_transport_enabled);
         #[cfg(feature = "udp")]
         s.field("udp_offer_version", &self.udp_offer_version);
+        #[cfg(feature = "udp")]
+        s.field("concurrent_udp_bootstrap", &self.concurrent_udp_bootstrap);
         s.field("certificate_validation", &self.certificate_validation);
         s.field(
             "certificate_validation_callback",
@@ -1165,6 +1177,8 @@ pub struct ConfigBuilder {
     udp_transport_enabled: bool,
     #[cfg(feature = "udp")]
     udp_offer_version: Option<UdpVersion>,
+    #[cfg(feature = "udp")]
+    concurrent_udp_bootstrap: bool,
     graphics_pipeline: Option<bool>,
     #[cfg(feature = "vmconnect")]
     vm_id: Option<String>,
@@ -1829,6 +1843,23 @@ impl ConfigBuilder {
     #[must_use]
     pub fn with_udp_offer_version(mut self, version: UdpVersion) -> Self {
         self.udp_offer_version = Some(version);
+        self
+    }
+
+    /// Establishes the UDP transport alongside the connection instead of before it goes on.
+    ///
+    /// Off by default: each Initiate Multitransport Request then holds the connection sequence until the UDP
+    /// bootstrap has succeeded or failed, so a session that starts has its tunnel already, but a server whose UDP
+    /// datagrams go unanswered delays every connection until the bootstrap gives up (about ten seconds).
+    ///
+    /// On, the connection sequence and the session go on over TCP while the bootstrap runs, as mstsc does. Its
+    /// outcome is reported to the server when it ends; on success the dynamic channels the server moves with
+    /// Soft-Sync go over the tunnel from then on, and on failure the session simply stays on TCP. A session that ends
+    /// first stops the bootstrap.
+    #[cfg(feature = "udp")]
+    #[must_use]
+    pub fn with_concurrent_udp_bootstrap(mut self, concurrent: bool) -> Self {
+        self.concurrent_udp_bootstrap = concurrent;
         self
     }
 
@@ -3149,6 +3180,8 @@ impl ConfigBuilder {
             udp_transport_enabled: self.udp_transport_enabled,
             #[cfg(feature = "udp")]
             udp_offer_version: self.udp_offer_version.unwrap_or(UdpVersion::V3),
+            #[cfg(feature = "udp")]
+            concurrent_udp_bootstrap: self.concurrent_udp_bootstrap,
             certificate_validation,
             certificate_validation_callback: self.certificate_validation_callback,
             #[cfg(feature = "entra-auth")]

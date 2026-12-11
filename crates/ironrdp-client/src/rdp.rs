@@ -3337,6 +3337,12 @@ pub(crate) struct UdpTunnel {
     bootstrap: Option<UdpBootstrapConfig>,
     #[cfg(feature = "udp")]
     attempted_protocols: Vec<ironrdp_pdu::rdp::multitransport::RequestedProtocol>,
+    /// UDP bootstraps running alongside the session ([`ConfigBuilder::with_concurrent_udp_bootstrap`]), whose
+    /// outcomes are still to be reported. They end with the session that holds them.
+    ///
+    /// [`ConfigBuilder::with_concurrent_udp_bootstrap`]: crate::config::ConfigBuilder::with_concurrent_udp_bootstrap
+    #[cfg(feature = "udp")]
+    pending: Vec<PendingUdpBootstrap>,
 }
 
 #[cfg(feature = "udp")]
@@ -3346,6 +3352,102 @@ struct UdpBootstrapConfig {
     server_name: String,
     offer_version: ironrdp_rdpeudp::pdu::UdpVersion,
     tls: ironrdp_rdpeudp_tokio::UdpTlsConfig,
+    /// Whether the bootstrap runs alongside the connection rather than holding it up.
+    concurrent: bool,
+}
+
+/// What a UDP bootstrap ends with: the outcome to report and, on success, the tunnel.
+#[cfg(feature = "udp")]
+type UdpBootstrapOutcome = (
+    ironrdp_connector::MultitransportResult,
+    Option<ironrdp_rdpeudp_tokio::UdpTransport>,
+);
+
+/// A UDP bootstrap running alongside the session.
+#[cfg(feature = "udp")]
+struct PendingUdpBootstrap {
+    request: ironrdp_pdu::rdp::multitransport::MultitransportRequestPdu,
+    attempt: Pin<Box<dyn Future<Output = UdpBootstrapOutcome> + Send>>,
+}
+
+/// Runs a UDP bootstrap to its outcome. A failure is logged once here and leaves the session on TCP.
+#[cfg(feature = "udp")]
+async fn udp_bootstrap_outcome(
+    request: ironrdp_pdu::rdp::multitransport::MultitransportRequestPdu,
+    config: UdpBootstrapConfig,
+) -> UdpBootstrapOutcome {
+    match bootstrap_udp_transport(request, config).await {
+        Ok(transport) => (ironrdp_connector::MultitransportResult::Success, Some(transport)),
+        Err(_) => (
+            ironrdp_connector::MultitransportResult::Failure(MultitransportResponsePdu::E_ABORT),
+            None,
+        ),
+    }
+}
+
+/// Resolves when the first of `pending` ends, removing it; never, when there are none.
+#[cfg(feature = "udp")]
+async fn next_finished_udp_bootstrap(
+    pending: &mut Vec<PendingUdpBootstrap>,
+) -> (
+    ironrdp_pdu::rdp::multitransport::MultitransportRequestPdu,
+    UdpBootstrapOutcome,
+) {
+    let (index, outcome) = core::future::poll_fn(|cx| {
+        pending
+            .iter_mut()
+            .enumerate()
+            .find_map(|(index, bootstrap)| match bootstrap.attempt.as_mut().poll(cx) {
+                Poll::Ready(outcome) => Some((index, outcome)),
+                Poll::Pending => None,
+            })
+            .map_or(Poll::Pending, Poll::Ready)
+    })
+    .await;
+    (pending.swap_remove(index).request, outcome)
+}
+
+/// Takes in the tunnel a UDP bootstrap running alongside the session ended with, and returns the response to
+/// report its outcome with, if one is owed.
+///
+/// The tunnel is set up before the response goes out: a server sends its Soft-Sync Request only after a successful
+/// response ([MS-RDPEDYC] 3.3.5.3.1), and the session must know the tunnel by then.
+///
+/// [MS-RDPEDYC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedyc/b64bcbe9-569f-4cec-906d-b02659aee043
+#[cfg(feature = "udp")]
+fn finish_udp_bootstrap(
+    active_stage: &mut ActiveStage,
+    udp_tunnel: &mut UdpTunnel,
+    request: &ironrdp_pdu::rdp::multitransport::MultitransportRequestPdu,
+    (result, transport): UdpBootstrapOutcome,
+    soft_sync: bool,
+) -> SessionResult<Vec<ActiveStageOutput>> {
+    let result = match transport {
+        Some(transport) if udp_tunnel.transport.is_none() => {
+            udp_tunnel.transport = Some(transport);
+            active_stage.enable_reliable_udp_dvc_tunnel()?;
+            info!(
+                request_id = request.request_id,
+                "Reliable UDP tunnel established during the session; awaiting DVC Soft-Sync"
+            );
+            result
+        }
+        Some(_) => {
+            warn!(
+                request_id = request.request_id,
+                "Declining a second reliable UDP tunnel"
+            );
+            ironrdp_connector::MultitransportResult::Failure(MultitransportResponsePdu::E_ABORT)
+        }
+        None => result,
+    };
+    let mut outputs = Vec::new();
+    if let Some(response) = result.response_pdu(request.request_id, soft_sync) {
+        outputs.push(ActiveStageOutput::ResponseFrame(
+            active_stage.encode_multitransport_response(&response)?,
+        ));
+    }
+    Ok(outputs)
 }
 
 #[cfg(feature = "udp")]
@@ -3388,7 +3490,7 @@ async fn bootstrap_udp_transport(
                 ironrdp_rdpeudp_tokio::UdpTransportErrorKind::PayloadTooLarge { .. } => "payload-too-large",
                 _ => "unknown",
             };
-            warn!(failure, "UDP multitransport bootstrap failed");
+            warn!(failure, %error, "UDP multitransport bootstrap failed; continuing with TCP");
             ironrdp_connector::custom_err!("UDP multitransport bootstrap", error)
         })?;
     bootstrap
@@ -4132,7 +4234,19 @@ where
                 certificate_validation_callback: callback,
                 certificate_validation_endpoint: config.destination.to_string(),
             },
+            concurrent: config.concurrent_udp_bootstrap,
         };
+        if udp_config.concurrent {
+            return finalize_with_concurrent_udp_bootstrap(
+                upgraded,
+                connector,
+                upgraded_framed,
+                config,
+                server_public_key,
+                udp_config,
+            )
+            .await;
+        }
         let connection_result = ironrdp_tokio::connect_finalize_with_multitransport(
             upgraded,
             connector,
@@ -4160,17 +4274,15 @@ where
                     ));
                 }
 
+                // A failure is logged by `bootstrap_udp_transport`.
                 match bootstrap_udp_transport(request, udp_config.clone()).await {
                     Ok(transport) => {
                         udp_state.transport = Some(transport);
                         Ok(ironrdp_connector::MultitransportResult::Success)
                     }
-                    Err(error) => {
-                        warn!(%error, "Reliable UDP bootstrap failed; continuing with TCP");
-                        Ok(ironrdp_connector::MultitransportResult::Failure(
-                            MultitransportResponsePdu::E_ABORT,
-                        ))
-                    }
+                    Err(_) => Ok(ironrdp_connector::MultitransportResult::Failure(
+                        MultitransportResponsePdu::E_ABORT,
+                    )),
                 }
             },
         )
@@ -4179,6 +4291,7 @@ where
             transport: udp_state.transport,
             bootstrap: Some(udp_config),
             attempted_protocols: udp_state.attempted_protocols,
+            pending: Vec::new(),
         };
         return Ok((connection_result, upgraded_framed, udp_tunnel));
     }
@@ -4195,6 +4308,83 @@ where
     .await?;
 
     Ok((connection_result, upgraded_framed, UdpTunnel::default()))
+}
+
+/// Completes the connection while the UDP bootstrap runs alongside it
+/// ([`ConfigBuilder::with_concurrent_udp_bootstrap`]).
+///
+/// A bootstrap that ends during the connection sequence has been reported by the time this returns, and its tunnel is
+/// in the returned [`UdpTunnel`]. One still running is in [`UdpTunnel::pending`], for the session to finish.
+///
+/// [`ConfigBuilder::with_concurrent_udp_bootstrap`]: crate::config::ConfigBuilder::with_concurrent_udp_bootstrap
+#[cfg(feature = "udp")]
+async fn finalize_with_concurrent_udp_bootstrap(
+    upgraded: ironrdp_tokio::Upgraded,
+    connector: ironrdp_connector::ClientConnector,
+    mut upgraded_framed: UpgradedFramed,
+    config: &Config,
+    server_public_key: Vec<u8>,
+    udp_config: UdpBootstrapConfig,
+) -> ConnectorResult<ConnectOutput> {
+    let mut attempted_protocols = Vec::new();
+    let (connection_result, attempts) = ironrdp_tokio::connect_finalize_with_concurrent_multitransport(
+        upgraded,
+        connector,
+        &mut upgraded_framed,
+        &mut ReqwestNetworkClient::new(),
+        (&config.destination).into(),
+        server_public_key,
+        config.kerberos_config.clone(),
+        |request: ironrdp_pdu::rdp::multitransport::MultitransportRequestPdu, soft_sync: bool| {
+            let decline = ironrdp_tokio::MultitransportStart::Respond(
+                ironrdp_connector::MultitransportResult::Failure(MultitransportResponsePdu::E_ABORT),
+            );
+            if attempted_protocols.contains(&request.requested_protocol) {
+                return decline;
+            }
+            attempted_protocols.push(request.requested_protocol);
+            if !soft_sync {
+                warn!(
+                    request_id = request.request_id,
+                    requested_protocol = ?request.requested_protocol,
+                    "Rejecting multitransport request without Soft-Sync"
+                );
+                return decline;
+            }
+            debug!(
+                request_id = request.request_id,
+                "Starting the reliable UDP bootstrap alongside the connection"
+            );
+            ironrdp_tokio::MultitransportStart::Concurrent(udp_bootstrap_outcome(request, udp_config.clone()))
+        },
+    )
+    .await?;
+
+    let mut udp_tunnel = UdpTunnel {
+        transport: None,
+        bootstrap: Some(udp_config),
+        attempted_protocols,
+        pending: Vec::new(),
+    };
+    for finished in attempts.finished {
+        if let Some(transport) = finished.output {
+            info!(
+                request_id = finished.deferred.request().request_id,
+                "Reliable UDP tunnel established during the connection"
+            );
+            udp_tunnel.transport.get_or_insert(transport);
+        }
+    }
+    udp_tunnel.pending = attempts
+        .pending
+        .into_iter()
+        .map(|pending| PendingUdpBootstrap {
+            request: pending.deferred.request().clone(),
+            attempt: pending.attempt,
+        })
+        .collect();
+
+    Ok((connection_result, upgraded_framed, udp_tunnel))
 }
 
 /// Validation callback that accepts the target certificate reported by a server redirection
@@ -5220,6 +5410,32 @@ async fn active_session(
                             ActiveSessionIteration::outputs(Vec::new())
                         }
                     }
+                    }
+                }
+                udp_bootstrap = async {
+                    #[cfg(feature = "udp")]
+                    {
+                        next_finished_udp_bootstrap(&mut udp_tunnel.pending).await
+                    }
+                    #[cfg(not(feature = "udp"))]
+                    {
+                        core::future::pending::<core::convert::Infallible>().await
+                    }
+                } => {
+                    #[cfg(feature = "udp")]
+                    {
+                        let (request, outcome) = udp_bootstrap;
+                        ActiveSessionIteration::outputs(finish_udp_bootstrap(
+                            &mut active_stage,
+                            &mut udp_tunnel,
+                            &request,
+                            outcome,
+                            multitransport_soft_sync,
+                        )?)
+                    }
+                    #[cfg(not(feature = "udp"))]
+                    {
+                        match udp_bootstrap {}
                     }
                 }
                 clipboard_event = clipboard_event => {
@@ -6258,62 +6474,67 @@ async fn active_session(
                 }
                 ActiveStageOutput::MultitransportRequest(request) => {
                     #[cfg(feature = "udp")]
-                    let (outcome, established_transport) =
-                        if udp_tunnel.attempted_protocols.contains(&request.requested_protocol) {
-                            warn!(
-                                request_id = request.request_id,
-                                requested_protocol = ?request.requested_protocol,
-                                "Rejecting duplicate multitransport request"
-                            );
-                            (
-                                ironrdp_connector::MultitransportResult::Failure(MultitransportResponsePdu::E_ABORT),
-                                None,
-                            )
-                        } else if !multitransport_soft_sync {
-                            udp_tunnel.attempted_protocols.push(request.requested_protocol);
-                            warn!(
-                                request_id = request.request_id,
-                                requested_protocol = ?request.requested_protocol,
-                                "Rejecting multitransport request without Soft-Sync"
-                            );
-                            (
-                                ironrdp_connector::MultitransportResult::Failure(MultitransportResponsePdu::E_ABORT),
-                                None,
-                            )
-                        } else if let Some(config) = udp_tunnel.bootstrap.clone() {
-                            udp_tunnel.attempted_protocols.push(request.requested_protocol);
-                            let Some(result) =
-                                cancelable_operation(bootstrap_udp_transport(request.clone(), config), close_receiver)
-                                    .await
-                            else {
-                                return Ok(RdpControlFlow::TerminatedGracefully(
-                                    GracefulDisconnectReason::UserInitiated,
-                                ));
-                            };
-                            match result {
-                                Ok(transport) => (ironrdp_connector::MultitransportResult::Success, Some(transport)),
-                                Err(error) => {
-                                    warn!(
-                                        request_id = request.request_id,
-                                        requested_protocol = ?request.requested_protocol,
-                                        %error,
-                                        "Reliable UDP bootstrap failed; continuing with TCP"
-                                    );
-                                    (
-                                        ironrdp_connector::MultitransportResult::Failure(
-                                            MultitransportResponsePdu::E_ABORT,
-                                        ),
-                                        None,
-                                    )
-                                }
-                            }
-                        } else {
-                            udp_tunnel.attempted_protocols.push(request.requested_protocol);
-                            (
-                                ironrdp_connector::MultitransportResult::Failure(MultitransportResponsePdu::E_ABORT),
-                                None,
-                            )
+                    let (outcome, established_transport) = if udp_tunnel
+                        .attempted_protocols
+                        .contains(&request.requested_protocol)
+                    {
+                        warn!(
+                            request_id = request.request_id,
+                            requested_protocol = ?request.requested_protocol,
+                            "Rejecting duplicate multitransport request"
+                        );
+                        (
+                            ironrdp_connector::MultitransportResult::Failure(MultitransportResponsePdu::E_ABORT),
+                            None,
+                        )
+                    } else if !multitransport_soft_sync {
+                        udp_tunnel.attempted_protocols.push(request.requested_protocol);
+                        warn!(
+                            request_id = request.request_id,
+                            requested_protocol = ?request.requested_protocol,
+                            "Rejecting multitransport request without Soft-Sync"
+                        );
+                        (
+                            ironrdp_connector::MultitransportResult::Failure(MultitransportResponsePdu::E_ABORT),
+                            None,
+                        )
+                    } else if let Some(config) = udp_tunnel.bootstrap.clone().filter(|config| config.concurrent) {
+                        // Reported when it ends; see the `udp_bootstrap` branch of the loop above.
+                        udp_tunnel.attempted_protocols.push(request.requested_protocol);
+                        debug!(
+                            request_id = request.request_id,
+                            "Starting the reliable UDP bootstrap alongside the session"
+                        );
+                        udp_tunnel.pending.push(PendingUdpBootstrap {
+                            request: request.clone(),
+                            attempt: Box::pin(udp_bootstrap_outcome(request.clone(), config)),
+                        });
+                        continue;
+                    } else if let Some(config) = udp_tunnel.bootstrap.clone() {
+                        udp_tunnel.attempted_protocols.push(request.requested_protocol);
+                        let Some(result) =
+                            cancelable_operation(bootstrap_udp_transport(request.clone(), config), close_receiver)
+                                .await
+                        else {
+                            return Ok(RdpControlFlow::TerminatedGracefully(
+                                GracefulDisconnectReason::UserInitiated,
+                            ));
                         };
+                        // A failure is logged by `bootstrap_udp_transport`.
+                        match result {
+                            Ok(transport) => (ironrdp_connector::MultitransportResult::Success, Some(transport)),
+                            Err(_) => (
+                                ironrdp_connector::MultitransportResult::Failure(MultitransportResponsePdu::E_ABORT),
+                                None,
+                            ),
+                        }
+                    } else {
+                        udp_tunnel.attempted_protocols.push(request.requested_protocol);
+                        (
+                            ironrdp_connector::MultitransportResult::Failure(MultitransportResponsePdu::E_ABORT),
+                            None,
+                        )
+                    };
                     #[cfg(not(feature = "udp"))]
                     let outcome = {
                         debug!(

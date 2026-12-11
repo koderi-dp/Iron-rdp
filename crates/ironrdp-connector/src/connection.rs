@@ -137,6 +137,92 @@ impl MultitransportResult {
     }
 }
 
+/// An Initiate Multitransport Request whose outcome is reported later, from
+/// [`ClientConnector::defer_multitransport()`].
+///
+/// [MS-RDPBCGR] 1.3.1.1 describes the sideband channel as created "out-of-band",
+/// and 3.2.5.15.1 gives the Initiate Multitransport Response no place in the
+/// connection sequence: the client sends it when the attempt has succeeded or
+/// failed. The server cannot wait for it either, since a successful attempt
+/// without Soft-Sync is never answered at all. So the attempt may outlast the
+/// connection sequence, and the response may go out at any point of it or of
+/// the session that follows, on the same MCS message channel.
+///
+/// This holds what that response needs once the connector has moved on, so
+/// whoever owns the connection's writer then can encode it.
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeferredMultitransport {
+    request: rdp::multitransport::MultitransportRequestPdu,
+    user_channel_id: u16,
+    message_channel_id: Option<u16>,
+    soft_sync: bool,
+}
+
+impl DeferredMultitransport {
+    /// The request whose outcome is still to be reported.
+    pub fn request(&self) -> &rdp::multitransport::MultitransportRequestPdu {
+        &self.request
+    }
+
+    /// Whether both peers advertised Soft-Sync when the request arrived.
+    pub fn soft_sync(&self) -> bool {
+        self.soft_sync
+    }
+
+    /// Encodes the Initiate Multitransport Response owed for `result`, or
+    /// nothing when none is owed (a success without Soft-Sync).
+    ///
+    /// The rules are those of [`ClientConnector::complete_multitransport()`].
+    pub fn encode_response(&self, result: &MultitransportResult, output: &mut WriteBuf) -> ConnectorResult<Written> {
+        let Some(channel_id) = multitransport_response_channel(result, self.soft_sync, self.message_channel_id)? else {
+            return Ok(Written::Nothing);
+        };
+        let response = result
+            .response_pdu(self.request.request_id, self.soft_sync)
+            .ok_or_else(|| general_err!("multitransport response channel selected without a required response"))?;
+        let written = encode_send_data_request(self.user_channel_id, channel_id, &response, output)?;
+        Written::from_size(written)
+    }
+}
+
+/// The channel an Initiate Multitransport Response for `result` goes out on,
+/// or `None` when no response is owed.
+///
+/// Which of the two applies is decided by the outcome as well as the mode.
+/// MS-RDPBCGR 3.2.5.15.1 asks for a response whenever the client could not
+/// initiate the sideband channel, with no Soft-Sync condition, and requires
+/// one either way once Soft-Sync is negotiated. 2.2.15.2 restricts only
+/// `S_OK`, which "MUST only be sent to a server that advertises the
+/// SOFTSYNC_TCP_TO_UDP flag". So a failure is reported whenever there is a
+/// channel to report it on, and only success is withheld.
+fn multitransport_response_channel(
+    result: &MultitransportResult,
+    soft_sync: bool,
+    message_channel_id: Option<u16>,
+) -> ConnectorResult<Option<u16>> {
+    if !result.response_required(soft_sync) {
+        return Ok(None);
+    }
+
+    match soft_sync {
+        // Soft-Sync obliges a response either way, and presupposes the
+        // message channel. Falling back to the I/O channel would put the
+        // response somewhere the server is not reading, so its absence is an
+        // error rather than a reason to improvise.
+        true => message_channel_id
+            .ok_or_else(|| general_err!("Soft-Sync was negotiated but the server never offered an MCS message channel"))
+            .map(Some),
+        // A failure is still reported: 3.2.5.15.1 asks for it whenever the
+        // client could not initiate the channel, with no Soft-Sync condition.
+        // It is a SHOULD, so a missing message channel means staying silent
+        // rather than failing a connection over an optional report. In
+        // practice one exists, since 2.2.15.1 puts the request on it.
+        false => Ok(message_channel_id),
+    }
+}
+
 /// Why a runtime-defined static virtual channel could not be registered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DynamicStaticChannelAttachError {
@@ -978,7 +1064,7 @@ impl ClientConnector {
     /// This does not by itself decide whether a response is sent. It gates
     /// success only: per [\[MS-RDPBCGR\] 2.2.15.2] `S_OK` "MUST only be sent to a
     /// server that advertises the SOFTSYNC_TCP_TO_UDP flag", while a failure is
-    /// reported either way. See [`Self::multitransport_response_channel`].
+    /// reported either way. See [`multitransport_response_channel`].
     ///
     /// [\[MS-RDPBCGR\] 2.2.15.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/44044233-e498-46f8-8e16-1ffa595a8e8b
     fn soft_sync_negotiated(&self) -> bool {
@@ -1201,54 +1287,49 @@ impl ClientConnector {
         )
     }
 
-    /// The channel an Initiate Multitransport Response goes out on, or `None`
-    /// when no response is owed.
+    /// Moves past the multitransport request currently surfaced without
+    /// reporting its outcome yet, and returns what reporting it later takes.
     ///
-    /// Which of the two applies is decided by the outcome as well as the mode.
-    /// MS-RDPBCGR 3.2.5.15.1 asks for a response whenever the client could not
-    /// initiate the sideband channel, with no Soft-Sync condition, and requires
-    /// one either way once Soft-Sync is negotiated. 2.2.15.2 restricts only
-    /// `S_OK`, which "MUST only be sent to a server that advertises the
-    /// SOFTSYNC_TCP_TO_UDP flag". So a failure is reported whenever there is a
-    /// channel to report it on, and only success is withheld.
+    /// Use this to establish the sideband transport while the connection
+    /// sequence goes on, as mstsc and FreeRDP do: the connector returns to
+    /// [`ClientConnectorState::MultitransportBootstrapping`] exactly as
+    /// [`complete_multitransport()`](Self::complete_multitransport) would, but
+    /// writes nothing. When the attempt ends, encode the response with
+    /// [`DeferredMultitransport::encode_response()`] and write it on the main
+    /// connection, whether the connection sequence is still running or not.
+    /// See [`DeferredMultitransport`] for why the protocol allows this.
     ///
-    /// Under Soft-Sync the message channel is presupposed, and falling back to
-    /// the I/O channel would put the response somewhere the server is not
-    /// reading, so its absence is an error rather than a reason to improvise.
-    ///
-    /// Borrows rather than consuming, so the caller can resolve this while the
-    /// connector is still in a state it can act on.
-    fn multitransport_response_channel(&self, result: &MultitransportResult) -> ConnectorResult<Option<u16>> {
+    /// Returns an error if the connector is not in `MultitransportPending`
+    /// state.
+    pub fn defer_multitransport(&mut self) -> ConnectorResult<DeferredMultitransport> {
         let ClientConnectorState::MultitransportPending {
+            io_channel_id,
+            user_channel_id,
             message_channel_id,
+            request,
+            requests_seen,
             soft_sync,
-            ..
         } = &self.state
         else {
-            return Ok(None);
+            return Err(reason_err!(
+                "MultitransportPending",
+                "defer_multitransport called outside MultitransportPending state",
+            ));
+        };
+        let deferred = DeferredMultitransport {
+            request: request.clone(),
+            user_channel_id: *user_channel_id,
+            message_channel_id: *message_channel_id,
+            soft_sync: *soft_sync,
+        };
+        self.state = ClientConnectorState::MultitransportBootstrapping {
+            io_channel_id: *io_channel_id,
+            user_channel_id: *user_channel_id,
+            message_channel_id: *message_channel_id,
+            requests_seen: *requests_seen,
         };
 
-        if !result.response_required(*soft_sync) {
-            return Ok(None);
-        }
-
-        match *soft_sync {
-            // Soft-Sync obliges a response either way, and presupposes the
-            // message channel. Falling back to the I/O channel would put the
-            // response somewhere the server is not reading, so its absence is an
-            // error rather than a reason to improvise.
-            true => message_channel_id
-                .ok_or_else(|| {
-                    general_err!("Soft-Sync was negotiated but the server never offered an MCS message channel")
-                })
-                .map(Some),
-            // A failure is still reported: 3.2.5.15.1 asks for it whenever the
-            // client could not initiate the channel, with no Soft-Sync condition.
-            // It is a SHOULD, so a missing message channel means staying silent
-            // rather than failing a connection over an optional report. In
-            // practice one exists, since 2.2.15.1 puts the request on it.
-            false => Ok(*message_channel_id),
-        }
+        Ok(deferred)
     }
 
     /// Shared body of [`Self::complete_multitransport`] and
@@ -1290,7 +1371,7 @@ impl ClientConnector {
         );
         let request_id = request.request_id;
 
-        let response_channel = self.multitransport_response_channel(&result)?;
+        let response_channel = multitransport_response_channel(&result, soft_sync, message_channel_id)?;
 
         // Whether a response is owed at all is decided by
         // `multitransport_response_channel`, which weighs the outcome against
