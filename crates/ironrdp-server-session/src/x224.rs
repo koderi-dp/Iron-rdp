@@ -114,7 +114,13 @@ impl Processor {
                 .contains(ClientEarlyCapabilityFlags::SUPPORT_HEART_BEAT_PDU),
             client_supports_errinfo: client_early_capability_flags
                 .contains(ClientEarlyCapabilityFlags::SUPPORT_ERR_INFO_PDU),
-            autodetect: autodetect.then(AutoDetectManager::new),
+            // Auto-detect PDUs go only to a client that said it supports them with
+            // RNS_UD_CS_SUPPORT_NETCHAR_AUTODETECT ([MS-RDPBCGR] 2.2.1.3.2). Requesting the
+            // message channel alone does not say so: it also carries heartbeats and the
+            // multitransport PDUs.
+            autodetect: (autodetect
+                && client_early_capability_flags.contains(ClientEarlyCapabilityFlags::SUPPORT_NET_CHAR_AUTODETECT))
+            .then(AutoDetectManager::new),
             soft_sync_negotiated,
             udp_migration_allowed: soft_sync_negotiated && multitransport_response_success == Some(true),
             udp_available: false,

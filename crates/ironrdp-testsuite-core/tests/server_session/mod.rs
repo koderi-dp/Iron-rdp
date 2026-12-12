@@ -1,3 +1,4 @@
+mod autodetect_support;
 mod error_info;
 mod graphics_bandwidth;
 mod heartbeat;
@@ -14,6 +15,7 @@ use ironrdp_dvc::pdu::{CapabilitiesResponsePdu, CapsVersion, CreateResponsePdu, 
 use ironrdp_dvc::{DrdynvcServer, DvcMessage, DvcProcessor, DvcServerProcessor};
 use ironrdp_pdu::Action;
 use ironrdp_pdu::PduResult;
+use ironrdp_pdu::gcc::ClientEarlyCapabilityFlags;
 use ironrdp_pdu::mcs::SendDataRequest;
 use ironrdp_pdu::x224::X224;
 use ironrdp_server_session::{ServerActiveStage, ServerActiveStageBuilder, ServerActiveStageOutput};
@@ -122,6 +124,7 @@ fn open_graphics(stage: &mut ServerActiveStage) -> u32 {
 fn stage_with_graphics_on_udp() -> (ServerActiveStage, u32) {
     let mut builder = builder(graphics_channels());
     builder.autodetect = true;
+    builder.client_early_capability_flags = ClientEarlyCapabilityFlags::SUPPORT_NET_CHAR_AUTODETECT;
     builder.activation.soft_sync_negotiated = true;
     builder.activation.multitransport_response_success = Some(true);
     let mut stage = builder.build();

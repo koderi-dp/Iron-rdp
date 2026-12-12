@@ -38,6 +38,9 @@ pub struct ServerActiveStageBuilder {
     pub client_early_capability_flags: ClientEarlyCapabilityFlags,
     /// Whether the server measures RTT and bandwidth with auto-detect ([MS-RDPBCGR] 1.3.9).
     ///
+    /// Only for a client whose [`Self::client_early_capability_flags`] include
+    /// `SUPPORT_NET_CHAR_AUTODETECT`; for any other client this has no effect.
+    ///
     /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
     pub autodetect: bool,
     /// The values negotiated by the first activation.

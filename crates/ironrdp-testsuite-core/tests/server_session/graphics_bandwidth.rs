@@ -4,6 +4,7 @@
 //! [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
 
 use ironrdp_core::{ReadCursor, decode, decode_cursor, encode_vec};
+use ironrdp_pdu::gcc::ClientEarlyCapabilityFlags;
 use ironrdp_pdu::mcs::SendDataIndication;
 use ironrdp_pdu::rdp::autodetect::{AutoDetectReqPdu, AutoDetectRequest};
 use ironrdp_pdu::x224::X224;
@@ -100,6 +101,7 @@ fn a_measured_udp_graphics_batch_is_bracketed_by_bare_tunnel_pdus() {
 fn a_measured_tcp_graphics_batch_is_bracketed_on_the_message_channel() {
     let mut builder = builder(graphics_channels());
     builder.autodetect = true;
+    builder.client_early_capability_flags = ClientEarlyCapabilityFlags::SUPPORT_NET_CHAR_AUTODETECT;
     let mut stage = builder.build();
     // Large enough to be worth measuring.
     let graphics = vec![1; BW_BRACKET_MIN_BYTES];
