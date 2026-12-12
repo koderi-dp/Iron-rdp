@@ -169,6 +169,95 @@ impl TextInputArea {
     }
 }
 
+/// The state of the UDP side channel ([MS-RDPEMT] over [MS-RDPEUDP]), reported with
+/// [`RdpOutputEvent::UdpTransport`].
+///
+/// [MS-RDPEMT]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemt/
+/// [MS-RDPEUDP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeudp/
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum UdpTransportState {
+    /// This client does not ask for UDP: the `udp` feature or the configuration
+    /// ([`ConfigBuilder::with_udp_transport`](crate::config::ConfigBuilder::with_udp_transport)) is off, or the
+    /// transport cannot carry it (a gateway).
+    Disabled,
+    /// The server offered no UDP transport during the connection.
+    NotOffered,
+    /// Being set up alongside the session
+    /// ([`ConfigBuilder::with_concurrent_udp_bootstrap`](crate::config::ConfigBuilder::with_concurrent_udp_bootstrap)).
+    SettingUp,
+    /// The reliable UDP tunnel is up. Dynamic channels move onto it when the server asks for that with a Soft-Sync
+    /// Request ([MS-RDPEDYC] 3.3.5.3); until then everything still travels over TCP.
+    ///
+    /// [MS-RDPEDYC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedyc/
+    Established,
+    /// Dynamic channels have moved onto the tunnel. If it closes from now on, the session ends with a transport
+    /// failure, since data in flight on it cannot be recovered over TCP.
+    InUse,
+    /// Setting the tunnel up failed or was declined; the session stays on TCP.
+    Failed(UdpTransportFailure),
+    /// The tunnel closed before any channel moved onto it; the session goes on over TCP.
+    Closed,
+}
+
+/// Why setting up the UDP side channel failed ([`UdpTransportState::Failed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum UdpTransportFailure {
+    /// The UDP socket could not be opened or used.
+    Socket,
+    /// The RDP-UDP handshake failed.
+    Handshake,
+    /// The server did not answer the RDP-UDP handshake in time.
+    HandshakeTimeout,
+    /// The TLS or DTLS handshake over UDP failed.
+    Tls,
+    /// The TLS or DTLS handshake over UDP did not finish in time.
+    TlsTimeout,
+    /// The multitransport tunnel ([MS-RDPEMT]) failed.
+    ///
+    /// [MS-RDPEMT]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemt/
+    Rdpemt,
+    /// The server did not answer the tunnel's Create Request in time.
+    TunnelTimeout,
+    /// The server rejected the tunnel.
+    TunnelRejected,
+    /// The transport's driver failed.
+    Driver,
+    /// The server asked for a protocol this client does not implement.
+    UnsupportedProtocol,
+    /// The server asked for UDP without Soft-Sync, which this client declines.
+    NoSoftSync,
+    /// Any other failure.
+    Other,
+}
+
+impl UdpTransportFailure {
+    /// A short name for logs and user interfaces: "handshake-timeout", "tls", ...
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Socket => "socket",
+            Self::Handshake => "handshake",
+            Self::HandshakeTimeout => "handshake-timeout",
+            Self::Tls => "tls",
+            Self::TlsTimeout => "tls-timeout",
+            Self::Rdpemt => "rdpemt",
+            Self::TunnelTimeout => "tunnel-timeout",
+            Self::TunnelRejected => "tunnel-rejected",
+            Self::Driver => "driver",
+            Self::UnsupportedProtocol => "unsupported-protocol",
+            Self::NoSoftSync => "no-soft-sync",
+            Self::Other => "other",
+        }
+    }
+}
+
+impl core::fmt::Display for UdpTransportFailure {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug)]
 pub enum RdpOutputEvent {
     /// Authentication used by this connection, sent before `Connected` or `AutoReconnected`.
@@ -199,6 +288,12 @@ pub enum RdpOutputEvent {
     /// A requested [`RdpInputEvent::MonitorLayout`] was dropped because it does not fit the
     /// server's Display Control capabilities. The session keeps its current layout.
     MonitorLayoutRejected,
+    /// The state of the UDP side channel.
+    ///
+    /// Sent once per connection before [`RdpOutputEvent::Connected`] (or the resumption of an automatic reconnect),
+    /// then whenever it changes during the session: a bootstrap running alongside the session ends, the channels
+    /// move onto the tunnel, or the tunnel closes before they did.
+    UdpTransport(UdpTransportState),
     /// Server Save Session Info notification.
     ///
     /// The PDU can contain sensitive session data, so this event does not expose its contents.
@@ -1796,6 +1891,13 @@ impl RdpClient {
                 self.emit_user_initiated_termination();
                 break;
             }
+            if !self
+                .send_output_event(RdpOutputEvent::UdpTransport(udp_tunnel.state()))
+                .await
+            {
+                self.emit_user_initiated_termination();
+                break;
+            }
             if reconnect_attempt == 0 {
                 if let Some(monitor_layout) = connection_result.monitor_layout.as_ref()
                     && !self
@@ -3345,6 +3447,52 @@ pub(crate) struct UdpTunnel {
     /// [`ConfigBuilder::with_concurrent_udp_bootstrap`]: crate::config::ConfigBuilder::with_concurrent_udp_bootstrap
     #[cfg(feature = "udp")]
     pending: Vec<PendingUdpBootstrap>,
+    /// Why the last bootstrap failed or was declined, if one did.
+    #[cfg(feature = "udp")]
+    failure: Option<UdpTransportFailure>,
+}
+
+impl UdpTunnel {
+    /// The state to report at the start of the session.
+    fn state(&self) -> UdpTransportState {
+        #[cfg(feature = "udp")]
+        {
+            udp_transport_state(
+                self.bootstrap.is_some(),
+                self.transport.is_some(),
+                !self.pending.is_empty(),
+                !self.attempted_protocols.is_empty(),
+                self.failure,
+            )
+        }
+        #[cfg(not(feature = "udp"))]
+        {
+            UdpTransportState::Disabled
+        }
+    }
+}
+
+/// The state of the UDP side channel: `asked` whether this client asks for UDP on this connection, `established`
+/// whether a tunnel is up, `setting_up` whether a bootstrap still runs, `offered` whether the server sent an
+/// Initiate Multitransport Request, and `failure` why the last bootstrap failed.
+#[cfg_attr(
+    not(feature = "udp"),
+    expect(dead_code, reason = "only the udp feature has a tunnel to report")
+)]
+fn udp_transport_state(
+    asked: bool,
+    established: bool,
+    setting_up: bool,
+    offered: bool,
+    failure: Option<UdpTransportFailure>,
+) -> UdpTransportState {
+    match (asked, established, setting_up, offered) {
+        (false, ..) => UdpTransportState::Disabled,
+        (true, true, ..) => UdpTransportState::Established,
+        (true, false, true, _) => UdpTransportState::SettingUp,
+        (true, false, false, false) => UdpTransportState::NotOffered,
+        (true, false, false, true) => UdpTransportState::Failed(failure.unwrap_or(UdpTransportFailure::Other)),
+    }
 }
 
 #[cfg(feature = "udp")]
@@ -3358,11 +3506,11 @@ struct UdpBootstrapConfig {
     concurrent: bool,
 }
 
-/// What a UDP bootstrap ends with: the outcome to report and, on success, the tunnel.
+/// What a UDP bootstrap ends with: the outcome to report and the tunnel, or why there is none.
 #[cfg(feature = "udp")]
 type UdpBootstrapOutcome = (
     ironrdp_connector::MultitransportResult,
-    Option<ironrdp_rdpeudp_tokio::UdpTransport>,
+    Result<ironrdp_rdpeudp_tokio::UdpTransport, UdpTransportFailure>,
 );
 
 /// A UDP bootstrap running alongside the session.
@@ -3379,10 +3527,10 @@ async fn udp_bootstrap_outcome(
     config: UdpBootstrapConfig,
 ) -> UdpBootstrapOutcome {
     match bootstrap_udp_transport(request, config).await {
-        Ok(transport) => (ironrdp_connector::MultitransportResult::Success, Some(transport)),
-        Err(_) => (
+        Ok(transport) => (ironrdp_connector::MultitransportResult::Success, Ok(transport)),
+        Err(failure) => (
             ironrdp_connector::MultitransportResult::Failure(MultitransportResponsePdu::E_ABORT),
-            None,
+            Err(failure),
         ),
     }
 }
@@ -3410,7 +3558,8 @@ async fn next_finished_udp_bootstrap(
 }
 
 /// Takes in the tunnel a UDP bootstrap running alongside the session ended with, and returns the response to
-/// report its outcome with, if one is owed.
+/// report its outcome with, if one is owed, and the state of the side channel to report to the embedder, if it
+/// changed.
 ///
 /// The tunnel is set up before the response goes out: a server sends its Soft-Sync Request only after a successful
 /// response ([MS-RDPEDYC] 3.3.5.3.1), and the session must know the tunnel by then.
@@ -3423,33 +3572,42 @@ fn finish_udp_bootstrap(
     request: &ironrdp_pdu::rdp::multitransport::MultitransportRequestPdu,
     (result, transport): UdpBootstrapOutcome,
     soft_sync: bool,
-) -> SessionResult<Vec<ActiveStageOutput>> {
-    let result = match transport {
-        Some(transport) if udp_tunnel.transport.is_none() => {
+) -> SessionResult<(Vec<ActiveStageOutput>, Option<UdpTransportState>)> {
+    let (result, state) = match transport {
+        Ok(transport) if udp_tunnel.transport.is_none() => {
             udp_tunnel.transport = Some(transport);
             active_stage.enable_reliable_udp_dvc_tunnel()?;
             info!(
                 request_id = request.request_id,
                 "Reliable UDP tunnel established during the session; awaiting DVC Soft-Sync"
             );
-            result
+            (result, None)
         }
-        Some(_) => {
+        Ok(_) => {
             warn!(
                 request_id = request.request_id,
                 "Declining a second reliable UDP tunnel"
             );
-            ironrdp_connector::MultitransportResult::Failure(MultitransportResponsePdu::E_ABORT)
+            (
+                ironrdp_connector::MultitransportResult::Failure(MultitransportResponsePdu::E_ABORT),
+                None,
+            )
         }
-        None => result,
+        Err(failure) => {
+            udp_tunnel.failure = Some(failure);
+            (result, None)
+        }
     };
+    // Reported only when nothing else changes it: a second tunnel declined, or a failed bootstrap while another
+    // tunnel is up or another bootstrap still runs, leaves the state as it was.
+    let state = state.or_else(|| Some(udp_tunnel.state()));
     let mut outputs = Vec::new();
     if let Some(response) = result.response_pdu(request.request_id, soft_sync) {
         outputs.push(ActiveStageOutput::ResponseFrame(
             active_stage.encode_multitransport_response(&response)?,
         ));
     }
-    Ok(outputs)
+    Ok((outputs, state))
 }
 
 #[cfg(feature = "udp")]
@@ -3457,13 +3615,14 @@ fn finish_udp_bootstrap(
 struct UdpBootstrapState {
     transport: Option<ironrdp_rdpeudp_tokio::UdpTransport>,
     attempted_protocols: Vec<ironrdp_pdu::rdp::multitransport::RequestedProtocol>,
+    failure: Option<UdpTransportFailure>,
 }
 
 #[cfg(feature = "udp")]
 async fn bootstrap_udp_transport(
     request: ironrdp_pdu::rdp::multitransport::MultitransportRequestPdu,
     config: UdpBootstrapConfig,
-) -> ConnectorResult<ironrdp_rdpeudp_tokio::UdpTransport> {
+) -> Result<ironrdp_rdpeudp_tokio::UdpTransport, UdpTransportFailure> {
     let mut bootstrap = ironrdp_rdpeudp_tokio::MultitransportBootstrap::new(request);
     bootstrap
         .connect(
@@ -3477,27 +3636,33 @@ async fn bootstrap_udp_transport(
         )
         .await
         .map_err(|error| {
-            let failure = match error.kind() {
-                ironrdp_rdpeudp_tokio::UdpTransportErrorKind::Socket(_) => "socket",
-                ironrdp_rdpeudp_tokio::UdpTransportErrorKind::Handshake(_) => "handshake",
-                ironrdp_rdpeudp_tokio::UdpTransportErrorKind::HandshakeTimeout => "handshake-timeout",
-                ironrdp_rdpeudp_tokio::UdpTransportErrorKind::Tls(_) => "tls",
-                ironrdp_rdpeudp_tokio::UdpTransportErrorKind::TlsTimeout => "tls-timeout",
-                ironrdp_rdpeudp_tokio::UdpTransportErrorKind::Rdpemt(_) => "rdpemt",
-                ironrdp_rdpeudp_tokio::UdpTransportErrorKind::TunnelTimeout => "tunnel-timeout",
-                ironrdp_rdpeudp_tokio::UdpTransportErrorKind::TunnelRejected { .. } => "tunnel-rejected",
-                ironrdp_rdpeudp_tokio::UdpTransportErrorKind::DriverPanic => "driver-panic",
-                ironrdp_rdpeudp_tokio::UdpTransportErrorKind::Driver(_) => "driver",
-                ironrdp_rdpeudp_tokio::UdpTransportErrorKind::UnsupportedProtocol { .. } => "unsupported-protocol",
-                ironrdp_rdpeudp_tokio::UdpTransportErrorKind::PayloadTooLarge { .. } => "payload-too-large",
-                _ => "unknown",
-            };
-            warn!(failure, %error, "UDP multitransport bootstrap failed; continuing with TCP");
-            ironrdp_connector::custom_err!("UDP multitransport bootstrap", error)
+            let failure = udp_transport_failure(error.kind());
+            warn!(failure = failure.as_str(), %error, "UDP multitransport bootstrap failed; continuing with TCP");
+            failure
         })?;
-    bootstrap
-        .take_transport()
-        .ok_or_else(|| ironrdp_connector::general_err!("successful UDP bootstrap did not produce a transport"))
+    bootstrap.take_transport().ok_or_else(|| {
+        warn!("Successful UDP bootstrap did not produce a transport; continuing with TCP");
+        UdpTransportFailure::Other
+    })
+}
+
+/// Why a UDP bootstrap failed, from its error.
+#[cfg(feature = "udp")]
+fn udp_transport_failure(kind: &ironrdp_rdpeudp_tokio::UdpTransportErrorKind) -> UdpTransportFailure {
+    use ironrdp_rdpeudp_tokio::UdpTransportErrorKind as Kind;
+    match kind {
+        Kind::Socket(_) => UdpTransportFailure::Socket,
+        Kind::Handshake(_) => UdpTransportFailure::Handshake,
+        Kind::HandshakeTimeout => UdpTransportFailure::HandshakeTimeout,
+        Kind::Tls(_) => UdpTransportFailure::Tls,
+        Kind::TlsTimeout => UdpTransportFailure::TlsTimeout,
+        Kind::Rdpemt(_) => UdpTransportFailure::Rdpemt,
+        Kind::TunnelTimeout => UdpTransportFailure::TunnelTimeout,
+        Kind::TunnelRejected { .. } => UdpTransportFailure::TunnelRejected,
+        Kind::DriverPanic | Kind::Driver(_) => UdpTransportFailure::Driver,
+        Kind::UnsupportedProtocol { .. } => UdpTransportFailure::UnsupportedProtocol,
+        _ => UdpTransportFailure::Other,
+    }
 }
 
 pub(crate) type ConnectOutput = (ConnectionOutcome, UpgradedFramed, UdpTunnel);
@@ -4271,6 +4436,7 @@ where
                         requested_protocol = ?request.requested_protocol,
                         "Rejecting multitransport request without Soft-Sync"
                     );
+                    udp_state.failure = Some(UdpTransportFailure::NoSoftSync);
                     return Ok(ironrdp_connector::MultitransportResult::Failure(
                         MultitransportResponsePdu::E_ABORT,
                     ));
@@ -4282,9 +4448,12 @@ where
                         udp_state.transport = Some(transport);
                         Ok(ironrdp_connector::MultitransportResult::Success)
                     }
-                    Err(_) => Ok(ironrdp_connector::MultitransportResult::Failure(
-                        MultitransportResponsePdu::E_ABORT,
-                    )),
+                    Err(failure) => {
+                        udp_state.failure = Some(failure);
+                        Ok(ironrdp_connector::MultitransportResult::Failure(
+                            MultitransportResponsePdu::E_ABORT,
+                        ))
+                    }
                 }
             },
         )
@@ -4294,6 +4463,7 @@ where
             bootstrap: Some(udp_config),
             attempted_protocols: udp_state.attempted_protocols,
             pending: Vec::new(),
+            failure: udp_state.failure,
         };
         return Ok((connection_result, upgraded_framed, udp_tunnel));
     }
@@ -4329,6 +4499,7 @@ async fn finalize_with_concurrent_udp_bootstrap(
     udp_config: UdpBootstrapConfig,
 ) -> ConnectorResult<ConnectOutput> {
     let mut attempted_protocols = Vec::new();
+    let mut failure = None;
     let (connection_result, attempts) = ironrdp_tokio::connect_finalize_with_concurrent_multitransport(
         upgraded,
         connector,
@@ -4351,6 +4522,7 @@ async fn finalize_with_concurrent_udp_bootstrap(
                     requested_protocol = ?request.requested_protocol,
                     "Rejecting multitransport request without Soft-Sync"
                 );
+                failure = Some(UdpTransportFailure::NoSoftSync);
                 return decline;
             }
             debug!(
@@ -4367,14 +4539,18 @@ async fn finalize_with_concurrent_udp_bootstrap(
         bootstrap: Some(udp_config),
         attempted_protocols,
         pending: Vec::new(),
+        failure,
     };
     for finished in attempts.finished {
-        if let Some(transport) = finished.output {
-            info!(
-                request_id = finished.deferred.request().request_id,
-                "Reliable UDP tunnel established during the connection"
-            );
-            udp_tunnel.transport.get_or_insert(transport);
+        match finished.output {
+            Ok(transport) => {
+                info!(
+                    request_id = finished.deferred.request().request_id,
+                    "Reliable UDP tunnel established during the connection"
+                );
+                udp_tunnel.transport.get_or_insert(transport);
+            }
+            Err(failure) => udp_tunnel.failure = Some(failure),
         }
     }
     udp_tunnel.pending = attempts
@@ -5216,8 +5392,26 @@ async fn active_session(
     let mut rdpei_input_state = None;
     #[cfg(feature = "telemetry")]
     let mut connection_telemetry = crate::telemetry::ConnectionTelemetry::new(connection_started);
+    #[cfg(feature = "udp")]
+    let mut udp_in_use_reported = false;
 
     let disconnect_reason = 'outer: loop {
+        // The server moved a channel onto the tunnel with its Soft-Sync Request.
+        #[cfg(feature = "udp")]
+        if !udp_in_use_reported && active_stage.reliable_udp_dvc_tunnel_in_use() {
+            udp_in_use_reported = true;
+            if !send_active_output_event(
+                output_event_sender,
+                RdpOutputEvent::UdpTransport(UdpTransportState::InUse),
+                close_receiver,
+            )
+            .await?
+            {
+                return Ok(RdpControlFlow::TerminatedGracefully(
+                    GracefulDisconnectReason::UserInitiated,
+                ));
+            }
+        }
         let shutting_down = graceful_shutdown_sent && initial_outputs.is_none();
         let resize_deadline = resize_queue.deadline();
         let input_batch_deadline = input_batcher.deadline();
@@ -5388,6 +5582,15 @@ async fn active_session(
                         }
                         active_stage.disable_reliable_udp_dvc_tunnel()?;
                         warn!("Reliable UDP tunnel closed before Soft-Sync; continuing with TCP");
+                        if !send_active_output_event(
+                            output_event_sender,
+                            RdpOutputEvent::UdpTransport(UdpTransportState::Closed),
+                            close_receiver,
+                        )
+                        .await?
+                        {
+                            break 'outer GracefulDisconnectReason::UserInitiated;
+                        }
                         ActiveSessionIteration::outputs(Vec::new())
                     }
                     Some(payload) if payload.is_empty() => {
@@ -5427,13 +5630,24 @@ async fn active_session(
                     #[cfg(feature = "udp")]
                     {
                         let (request, outcome) = udp_bootstrap;
-                        ActiveSessionIteration::outputs(finish_udp_bootstrap(
+                        let (outputs, state) = finish_udp_bootstrap(
                             &mut active_stage,
                             &mut udp_tunnel,
                             &request,
                             outcome,
                             multitransport_soft_sync,
-                        )?)
+                        )?;
+                        if let Some(state) = state
+                            && !send_active_output_event(
+                                output_event_sender,
+                                RdpOutputEvent::UdpTransport(state),
+                                close_receiver,
+                            )
+                            .await?
+                        {
+                            break 'outer GracefulDisconnectReason::UserInitiated;
+                        }
+                        ActiveSessionIteration::outputs(outputs)
                     }
                     #[cfg(not(feature = "udp"))]
                     {
@@ -7662,6 +7876,43 @@ mod tests {
         assert!(clone.auto_reconnect_cookie_available());
         sender.session_status.set_auto_reconnect_cookie_available(false);
         assert!(!clone.auto_reconnect_cookie_available());
+    }
+
+    #[test]
+    fn the_udp_state_follows_what_the_connection_did() {
+        use super::{UdpTransportFailure as F, UdpTransportState as S, udp_transport_state as state};
+
+        assert_eq!(state(false, false, false, false, None), S::Disabled);
+        assert_eq!(state(true, false, false, false, None), S::NotOffered);
+        assert_eq!(state(true, false, true, true, None), S::SettingUp);
+        assert_eq!(state(true, true, false, true, None), S::Established);
+        // A tunnel that is up wins over an earlier failure and a second bootstrap still running.
+        assert_eq!(state(true, true, true, true, Some(F::Tls)), S::Established);
+        assert_eq!(
+            state(true, false, false, true, Some(F::HandshakeTimeout)),
+            S::Failed(F::HandshakeTimeout)
+        );
+        assert_eq!(
+            state(true, false, false, true, Some(F::NoSoftSync)),
+            S::Failed(F::NoSoftSync)
+        );
+        assert_eq!(state(true, false, false, true, None), S::Failed(F::Other));
+    }
+
+    #[cfg(feature = "udp")]
+    #[test]
+    fn a_udp_bootstrap_error_names_its_failure() {
+        use ironrdp_rdpeudp_tokio::UdpTransportErrorKind as Kind;
+
+        use super::{UdpTransportFailure as F, udp_transport_failure as failure};
+
+        assert_eq!(failure(&Kind::HandshakeTimeout), F::HandshakeTimeout);
+        assert_eq!(failure(&Kind::Socket(io::Error::other("refused"))), F::Socket);
+        assert_eq!(failure(&Kind::TunnelRejected { hr_response: 1 }), F::TunnelRejected);
+        assert_eq!(failure(&Kind::DriverPanic), F::Driver);
+        assert_eq!(failure(&Kind::PayloadTooLarge { len: 1 }), F::Other);
+        assert_eq!(F::HandshakeTimeout.to_string(), "handshake-timeout");
+        assert_eq!(F::NoSoftSync.as_str(), "no-soft-sync");
     }
 
     #[test]

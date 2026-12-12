@@ -11252,3 +11252,192 @@ async fn ending_the_session_stops_a_running_udp_bootstrap() {
         })
         .await;
 }
+
+/// Where a server for [`udp_states`] has its UDP side channel.
+#[derive(Clone, Copy)]
+enum ServerUdp {
+    /// None offered.
+    Off,
+    /// On the TCP listener's port, where the client sends its datagrams.
+    OnTheListeningPort,
+    /// Offered, but on another port, so the client's datagrams reach nothing.
+    Elsewhere,
+}
+
+/// The UDP side channel states an `RdpClient` reports against a TLS server whose UDP side channel is `server_udp`,
+/// with `client_udp` asking for UDP (alongside the connection) or not, until it reports a state `until` accepts or
+/// for one second after it connected; an error says why the client did not get that far.
+async fn udp_states(
+    server_udp: ServerUdp,
+    client_udp: bool,
+    until: impl Fn(&ironrdp_client::rdp::UdpTransportState) -> bool,
+) -> Result<Vec<ironrdp_client::rdp::UdpTransportState>, String> {
+    use ironrdp_client::config::{ConfigBuilder, Destination};
+    use ironrdp_client::rdp::{RdpClient, RdpOutputEvent};
+
+    let free_udp_port = || {
+        std::net::UdpSocket::bind("127.0.0.1:0")
+            .and_then(|socket| socket.local_addr())
+            .expect("pick a free UDP port")
+            .port()
+    };
+    let port = free_udp_port();
+    let tcp_addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let acceptor = test_tls_identity()
+        .make_acceptor()
+        .expect("failed to build TLS acceptor");
+    let (display_tx, display_rx) = mpsc::unbounded_channel();
+    let builder = RdpServer::builder()
+        .with_addr(tcp_addr)
+        .with_tls(acceptor)
+        .with_input_handler(TestInputHandler)
+        .with_display_handler(TestDisplay {
+            rx: Arc::new(Mutex::new(display_rx)),
+            offers_display_control: true,
+        });
+    let mut server = match server_udp {
+        ServerUdp::Off => builder.build(),
+        ServerUdp::OnTheListeningPort => builder.with_udp_transport(tcp_addr).build(),
+        ServerUdp::Elsewhere => builder
+            .with_udp_transport(([127, 0, 0, 1], free_udp_port()).into())
+            .build(),
+    };
+    server.set_credentials(Some(server::Credentials {
+        username: USERNAME.into(),
+        password: PASSWORD.into(),
+        domain: None,
+    }));
+    let handle = server.handle().clone();
+
+    let local = tokio::task::LocalSet::new();
+    Box::pin(local.run_until(async move {
+        let _display_tx = display_tx;
+        let server_task = tokio::task::spawn_local(async move { server.run().await.unwrap() });
+        let config = ConfigBuilder::new()
+            .with_destination(Destination::from_parts("127.0.0.1", port))
+            .with_username(USERNAME)
+            .with_password(PASSWORD)
+            .with_credssp(false)
+            .with_client_build(1)
+            .with_client_dir("C:\\")
+            .with_platform(MajorPlatformType::WINDOWS)
+            .with_client_name("client")
+            .with_clipboard(ironrdp_client::config::ClipboardType::Disable)
+            .with_udp_transport(client_udp)
+            .with_concurrent_udp_bootstrap(true)
+            .build()
+            .expect("client configuration");
+        let (output_tx, mut output_rx) = ironrdp_client::output_channel::output_channel(64);
+        let client = RdpClient::new(config, output_tx);
+        let input = client.input_sender();
+        let client_task = tokio::task::spawn_local(client.run());
+
+        let mut states = Vec::new();
+        let mut connected_at: Option<tokio::time::Instant> = None;
+        let seen = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let wait = match connected_at {
+                    Some(at) => (at + Duration::from_secs(1)).saturating_duration_since(tokio::time::Instant::now()),
+                    None => Duration::from_secs(30),
+                };
+                let Ok(event) = tokio::time::timeout(wait, output_rx.recv()).await else {
+                    return Ok(());
+                };
+                match event.expect("the client is running") {
+                    RdpOutputEvent::UdpTransport(state) => {
+                        let done = until(&state);
+                        states.push(state);
+                        if done {
+                            return Ok(());
+                        }
+                    }
+                    RdpOutputEvent::Connected => {
+                        if states.is_empty() {
+                            return Err("Connected came before any UDP state".to_owned());
+                        }
+                        connected_at = Some(tokio::time::Instant::now());
+                    }
+                    RdpOutputEvent::ConnectionFailure(error) => {
+                        return Err(format!("the client failed to connect: {error:?}"));
+                    }
+                    RdpOutputEvent::Terminated(result) => {
+                        return Err(format!("the client disconnected early: {result:?}"));
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        input.request_graceful_close();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while let Some(event) = output_rx.recv().await {
+                if matches!(event, RdpOutputEvent::Terminated(_)) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the client shuts down");
+        client_task.await.unwrap();
+        handle.quit("UDP state test complete").unwrap();
+        server_task.await.unwrap();
+        match seen {
+            Ok(Ok(())) => Ok(states),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(format!("the expected state did not come; got {states:?}")),
+        }
+    }))
+    .await
+}
+
+// oracle: spec MS-RDPBCGR §1.3.1.1 and §3.2.5.15.1 set the sideband channel up out-of-band after an Initiate
+// Multitransport Request; the client reports to its embedder where that stands.
+#[tokio::test]
+async fn the_client_reports_its_udp_tunnel_coming_up() {
+    use ironrdp_client::rdp::UdpTransportState;
+
+    let states = udp_states(ServerUdp::OnTheListeningPort, true, |s| {
+        *s == UdpTransportState::Established
+    })
+    .await
+    .expect("the client connects");
+    assert!(
+        matches!(
+            states.as_slice(),
+            [UdpTransportState::SettingUp, UdpTransportState::Established] | [UdpTransportState::Established]
+        ),
+        "{states:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_client_reports_why_its_udp_tunnel_failed() {
+    use ironrdp_client::rdp::UdpTransportState;
+
+    let states = udp_states(ServerUdp::Elsewhere, true, |s| {
+        matches!(s, UdpTransportState::Failed(_))
+    })
+    .await
+    .expect("the client connects");
+    assert!(
+        matches!(
+            states.as_slice(),
+            [UdpTransportState::SettingUp, UdpTransportState::Failed(_)] | [UdpTransportState::Failed(_)]
+        ),
+        "{states:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_client_reports_udp_not_offered_or_not_asked_for() {
+    use ironrdp_client::rdp::UdpTransportState;
+
+    assert_eq!(
+        udp_states(ServerUdp::Off, true, |_| false).await,
+        Ok(vec![UdpTransportState::NotOffered])
+    );
+    assert_eq!(
+        udp_states(ServerUdp::OnTheListeningPort, false, |_| false).await,
+        Ok(vec![UdpTransportState::Disabled])
+    );
+}

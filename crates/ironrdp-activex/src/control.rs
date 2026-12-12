@@ -13645,7 +13645,8 @@ impl Control {
                                             RdpOutputEvent::KeyboardIndicators(_)
                                             | RdpOutputEvent::KeyboardImeStatus(_)
                                             | RdpOutputEvent::PlaySound(_)
-                                            | RdpOutputEvent::ServerStatus(_) => {}
+                                            | RdpOutputEvent::ServerStatus(_)
+                                            | RdpOutputEvent::UdpTransport(_) => {}
                                             RdpOutputEvent::MalformedBitmapDisplayRedraw => {
                                                 trace_host_call("RdpWorker::MalformedBitmapDisplayRedraw");
                                             }

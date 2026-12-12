@@ -857,6 +857,7 @@ impl RpcApp {
             // The window follows the desktop image, which carries its own size.
             RdpOutputEvent::DesktopSize(_) => {}
             RdpOutputEvent::RemoteSessionId(session_id) => debug!(session_id, "Remote session ID"),
+            RdpOutputEvent::UdpTransport(state) => debug!(?state, "UDP side channel"),
             RdpOutputEvent::PostLogonDisplayRedraw => info!("Requested post-logon display redraw"),
             RdpOutputEvent::MalformedBitmapDisplayRedraw => {
                 warn!("Requested display redraw after discarding a malformed bitmap update");
