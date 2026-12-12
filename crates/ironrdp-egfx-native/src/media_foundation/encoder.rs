@@ -1016,6 +1016,12 @@ impl Transform {
                     // SAFETY: valid transform and media type.
                     unsafe { self.transform.SetOutputType(0, &changed, 0) }
                         .map_err(error("failed to follow an H.264 encoder format change"))?;
+                    // An asynchronous transform announces the output again with its own event;
+                    // calling `ProcessOutput` before that fails with `E_UNEXPECTED` (the Intel
+                    // encoder, 2026-12-12).
+                    if self.events.is_some() {
+                        return Ok(None);
+                    }
                 }
                 Err(failure) => return Err(EncoderError::new("the H.264 encoder failed", failure)),
             }
