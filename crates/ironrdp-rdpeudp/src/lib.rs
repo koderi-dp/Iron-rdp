@@ -20,4 +20,5 @@ pub(crate) mod timer;
 
 pub use self::connection::{ConnectionConfig, Event, RdpeudpConnection, Side, Transmit, V1Stats};
 pub use self::error::{RdpeudpError, RdpeudpErrorExt, RdpeudpErrorKind, RdpeudpResult, SendError};
+pub use self::rtt::RttStats;
 pub use self::time::MonotonicInstant;

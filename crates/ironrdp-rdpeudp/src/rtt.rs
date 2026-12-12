@@ -78,6 +78,32 @@ pub(crate) struct RttEstimator {
 
     /// Current retransmission timeout, always clamped to [MIN_RTO, MAX_RTO].
     rto: Duration,
+
+    /// The most recent sample.
+    latest: Option<Duration>,
+
+    /// The lowest sample so far.
+    min: Option<Duration>,
+
+    /// Samples taken so far.
+    samples: u64,
+}
+
+/// What a connection knows about its round trip, for diagnostics and user interfaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RttStats {
+    /// The smoothed round trip (RFC 6298 SRTT); `None` before the first sample.
+    pub smoothed: Option<Duration>,
+    /// The most recent sample.
+    pub latest: Option<Duration>,
+    /// The lowest sample since the connection started.
+    pub min: Option<Duration>,
+    /// Samples taken since the connection started. Samples come from the handshake and from
+    /// acknowledgements of data this side sent, other than delayed acknowledgements and
+    /// retransmissions, so a side that sends little has few.
+    pub samples: u64,
+    /// The retransmission timeout in effect.
+    pub rto: Duration,
 }
 
 impl RttEstimator {
@@ -89,6 +115,9 @@ impl RttEstimator {
             srtt: None,
             rttvar: Duration::ZERO,
             rto: INITIAL_RTO,
+            latest: None,
+            min: None,
+            samples: 0,
         }
     }
 
@@ -102,6 +131,10 @@ impl RttEstimator {
     /// The caller must also not pass samples from retransmitted packets,
     /// per Karn's algorithm (RFC 6298 Section 3).
     pub(crate) fn update(&mut self, rtt: Duration) {
+        self.latest = Some(rtt);
+        self.min = Some(self.min.map_or(rtt, |min| min.min(rtt)));
+        self.samples += 1;
+
         match self.srtt {
             None => {
                 // RFC 6298 Section 2.2: First measurement
@@ -149,6 +182,17 @@ impl RttEstimator {
     /// Current smoothed RTT, if any samples have been collected.
     pub(crate) fn srtt(&self) -> Option<Duration> {
         self.srtt
+    }
+
+    /// A snapshot of the estimate.
+    pub(crate) fn stats(&self) -> RttStats {
+        RttStats {
+            smoothed: self.srtt,
+            latest: self.latest,
+            min: self.min,
+            samples: self.samples,
+            rto: self.rto,
+        }
     }
 
     /// Current RTT variance.
@@ -217,6 +261,29 @@ mod tests {
         // RFC 6298 Section 2.2: SRTT = R, RTTVAR = R/2
         assert_eq!(rtt.srtt(), Some(sample));
         assert_eq!(rtt.rttvar(), sample / 2);
+    }
+
+    #[test]
+    fn stats_follow_the_samples() {
+        let mut rtt = RttEstimator::new();
+        assert_eq!(
+            rtt.stats(),
+            RttStats {
+                rto: INITIAL_RTO,
+                ..RttStats::default()
+            }
+        );
+
+        rtt.update(Duration::from_millis(8));
+        rtt.update(Duration::from_millis(3));
+        rtt.update(Duration::from_millis(5));
+
+        let stats = rtt.stats();
+        assert_eq!(stats.smoothed, rtt.srtt());
+        assert_eq!(stats.latest, Some(Duration::from_millis(5)));
+        assert_eq!(stats.min, Some(Duration::from_millis(3)));
+        assert_eq!(stats.samples, 3);
+        assert_eq!(stats.rto, rtt.rto());
     }
 
     #[test]

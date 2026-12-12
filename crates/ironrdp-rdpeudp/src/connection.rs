@@ -45,7 +45,7 @@ use crate::pdu::v2_header::{LOG_WINDOW_SIZE_MAX, V2Header};
 use crate::pdu::{SourceData, SourcePayloadHeader, V1AckOfAcksHeader, V1Datagram, V2Packet};
 use crate::recv_window::RecvWindow;
 use crate::reliability::ReliabilityController;
-use crate::rtt::RttEstimator;
+use crate::rtt::{RttEstimator, RttStats};
 use crate::send_window::SendWindow;
 use crate::seq;
 use crate::timer::{Timer, TimerTable};
@@ -968,6 +968,14 @@ impl RdpeudpConnection {
     /// Current smoothed RTT estimate, if available.
     pub fn srtt(&self) -> Option<Duration> {
         self.rtt.srtt()
+    }
+
+    /// The round trip as measured so far, with the retransmission timeout in effect.
+    pub fn rtt_stats(&self) -> RttStats {
+        RttStats {
+            rto: self.effective_rto(),
+            ..self.rtt.stats()
+        }
     }
 
     /// Current retransmission timeout.
@@ -2895,6 +2903,11 @@ mod tests {
         conn.sample_handshake_rtt(sent_at + Duration::from_millis(40));
 
         assert_eq!(conn.rtt.srtt(), Some(Duration::from_millis(40)));
+        let stats = conn.rtt_stats();
+        assert_eq!(stats.smoothed, Some(Duration::from_millis(40)));
+        assert_eq!(stats.latest, Some(Duration::from_millis(40)));
+        assert_eq!(stats.min, Some(Duration::from_millis(40)));
+        assert_eq!(stats.samples, 1);
     }
 
     /// Karn's algorithm (RFC 6298 Section 3): a retransmitted handshake
