@@ -15,11 +15,11 @@
 use crate::clock::Clock;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::time::Duration;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use ironrdp_rdpemt::{RdpemtErrorExt as _, TunnelConfig};
 use ironrdp_rdpeudp::pdu::V1Datagram;
-use ironrdp_rdpeudp::{ConnectionConfig, RdpeudpConnection, RdpeudpErrorExt as _};
+use ironrdp_rdpeudp::{ConnectionConfig, RdpeudpConnection, RdpeudpErrorExt as _, RttStats};
 use ironrdp_tls::{CertificateValidation, CertificateValidationCallback};
 use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncWriteExt as _;
@@ -296,6 +296,29 @@ impl UdpTransportSender {
     }
 }
 
+/// Read-only statistics of a [`UdpTransport`], for diagnostics and user interfaces.
+///
+/// Cheap to clone and to keep: it does not keep the transport alive, and reports nothing once
+/// the transport has closed.
+#[derive(Clone)]
+pub struct UdpTransportStats(Weak<Mutex<SharedIo>>);
+
+impl UdpTransportStats {
+    /// The RDP-UDP connection's round trip as last measured (updated by the transport's driver as
+    /// it takes samples); `None` once the transport has closed.
+    pub fn round_trip(&self) -> Option<RttStats> {
+        let shared = self.0.upgrade()?;
+        let shared = shared.lock().ok()?;
+        (!shared.closed).then_some(shared.rtt)
+    }
+}
+
+impl core::fmt::Debug for UdpTransportStats {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("UdpTransportStats").field(&self.round_trip()).finish()
+    }
+}
+
 /// Handle to an established UDP transport.
 ///
 /// Provides bidirectional higher-layer data (DVC frames) over the
@@ -382,6 +405,11 @@ impl UdpTransport {
     /// `recv()` wait.
     pub fn sender(&self) -> UdpTransportSender {
         UdpTransportSender(self.data_tx.clone())
+    }
+
+    /// A handle to this transport's statistics, which can be kept and read from anywhere.
+    pub fn stats(&self) -> UdpTransportStats {
+        UdpTransportStats(Arc::downgrade(&self.shared))
     }
 
     /// Shut down the transport, closing the RDPEUDP2 connection.

@@ -18,7 +18,7 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 use ironrdp_rdpeudp::pdu::{V1Datagram, V1Flags};
-use ironrdp_rdpeudp::{Event, RdpeudpConnection, RdpeudpError, RdpeudpErrorKind, SendError};
+use ironrdp_rdpeudp::{Event, RdpeudpConnection, RdpeudpError, RdpeudpErrorKind, RttStats, SendError};
 use tokio::net::UdpSocket;
 use tokio::sync::Notify;
 use tracing::{debug, info, trace};
@@ -96,6 +96,8 @@ pub(crate) struct Driver<S: DatagramIo> {
     /// dropped or treated as a fatal error.
     pending_write: Option<Vec<u8>>,
     stream_released: bool,
+    /// The round trip last published to `shared`.
+    published_rtt: RttStats,
 }
 
 impl<S: DatagramIo> Driver<S> {
@@ -115,6 +117,7 @@ impl<S: DatagramIo> Driver<S> {
             clock: Clock::new(),
             pending_write: None,
             stream_released: false,
+            published_rtt: RttStats::default(),
         }
     }
 
@@ -280,6 +283,7 @@ impl<S: DatagramIo> Driver<S> {
             // being closed, so this is safe to call unconditionally rather
             // than threading it through every branch that might free room.
             self.flush_pending_write().await?;
+            self.publish_rtt();
 
             if self.conn.is_closed() {
                 // Propagate close to the stream side
@@ -290,6 +294,19 @@ impl<S: DatagramIo> Driver<S> {
                 shared.close();
                 return Ok(());
             }
+        }
+    }
+
+    /// Copies the connection's round trip to `shared` for the transport's statistics handle, when
+    /// it changed (a new sample, or a new retransmission timeout).
+    fn publish_rtt(&mut self) {
+        let rtt = self.conn.rtt_stats();
+        if rtt == self.published_rtt {
+            return;
+        }
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.rtt = rtt;
+            self.published_rtt = rtt;
         }
     }
 

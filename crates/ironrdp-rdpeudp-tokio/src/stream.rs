@@ -12,6 +12,7 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 use bytes::BytesMut;
+use ironrdp_rdpeudp::RttStats;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tracing::{debug, trace};
 
@@ -80,6 +81,9 @@ pub(crate) struct SharedIo {
 
     /// Set when the RDPEUDP2 connection has been cleanly shut down.
     pub(crate) closed: bool,
+
+    /// The connection's round trip, as the driver last published it.
+    pub(crate) rtt: RttStats,
 }
 
 impl SharedIo {
@@ -94,6 +98,7 @@ impl SharedIo {
             write_room_waker: None,
             error: None,
             closed: false,
+            rtt: RttStats::default(),
         }
     }
 

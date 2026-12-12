@@ -204,6 +204,40 @@ async fn full_stack_loopback_handshake_ipv6() {
     server.shutdown().await.expect("server shutdown");
 }
 
+/// The client's round trip, as the transport's statistics handle reports it, follows the samples
+/// the connection takes; the handle reports nothing once the transport is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_round_trip_is_reported_while_the_transport_lives() {
+    let (client, mut server) = establish_loopback_pair_on("127.0.0.1:0").await;
+    let stats = client.stats();
+
+    // The handshake gave the first sample.
+    let first = stats.round_trip().expect("a live transport has statistics");
+    assert!(first.samples >= 1, "{first:?}");
+    assert!(first.smoothed.is_some() && first.latest.is_some() && first.min.is_some());
+    assert!(first.min <= first.latest, "{first:?}");
+    assert!(first.smoothed.expect("smoothed") < Duration::from_secs(1), "{first:?}");
+
+    // Data the client sends is acknowledged; those acknowledgements give more samples.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        client.send(vec![0x42; 1000]).await.expect("client send");
+        server.recv().await.expect("server recv");
+        let now = stats.round_trip().expect("statistics");
+        if now.samples > first.samples {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no new sample: {now:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let cloned = stats.clone();
+    client.shutdown().await.expect("client shutdown");
+    assert_eq!(stats.round_trip(), None, "a closed transport reports nothing");
+    assert_eq!(cloned.round_trip(), None);
+    server.shutdown().await.expect("server shutdown");
+}
+
 /// Verify bidirectional data transfer through the tunnel.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn full_stack_bidirectional_data() {
