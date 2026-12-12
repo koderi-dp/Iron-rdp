@@ -313,6 +313,7 @@ impl Processor {
                 }
                 Some(ServerActiveStageOutput::AutoDetect(AutoDetectMeasurement::Bandwidth {
                     bandwidth_kbps,
+                    burst: ad.last_bandwidth_was_burst(),
                 }))
             }
             AutoDetectOutcome::Unmatched => {

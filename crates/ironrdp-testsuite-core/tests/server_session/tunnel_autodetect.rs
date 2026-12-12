@@ -54,7 +54,8 @@ fn bandwidth_results_on_the_tunnel_complete_the_measurement() {
         matches!(
             outputs.as_slice(),
             [ServerActiveStageOutput::AutoDetect(AutoDetectMeasurement::Bandwidth {
-                bandwidth_kbps: Some(1000)
+                bandwidth_kbps: Some(1000),
+                burst: true,
             })]
         ),
         "{outputs:?}"

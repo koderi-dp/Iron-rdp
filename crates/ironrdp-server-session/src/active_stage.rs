@@ -389,6 +389,10 @@ pub enum AutoDetectMeasurement {
         /// The measured bandwidth in kilobits per second, or `None` when the measurement
         /// completed without a usable figure.
         bandwidth_kbps: Option<u32>,
+        /// Whether the measurement was timed around a single large write, a burst the link had to
+        /// carry, rather than over a window of ordinary traffic, which counts only what the server
+        /// happened to send; see `AutoDetectManager::last_bandwidth_was_burst`.
+        burst: bool,
     },
 }
 

@@ -83,6 +83,8 @@ pub struct AutoDetectManager {
     pending_bw: Option<PendingBandwidth>,
     /// Most recently measured bandwidth in kilobits per second.
     bandwidth_kbps: Option<u32>,
+    /// Whether the last completed bandwidth measurement was bracketed around a single write.
+    last_bandwidth_was_burst: bool,
     /// Counts RTT ticks to pace bandwidth measurements (see [`BW_MEASURE_INTERVAL_TICKS`]).
     bw_tick_count: u32,
     /// When the last bracketed measurement began, for pacing brackets.
@@ -143,7 +145,12 @@ enum PendingBandwidth {
     /// that never answers. A bracketed measurement carries over the time its
     /// Start was sent. A tick window has no clock when its Stop goes out, so
     /// it stays `None` until the first expiry pass that sees it stamps it.
-    AwaitingResults { sequence: u16, since_ms: Option<u64> },
+    /// `burst` tells a bracketed measurement from a tick window.
+    AwaitingResults {
+        sequence: u16,
+        since_ms: Option<u64>,
+        burst: bool,
+    },
 }
 
 impl AutoDetectManager {
@@ -154,6 +161,7 @@ impl AutoDetectManager {
             rtt_samples: VecDeque::with_capacity(RTT_WINDOW_SIZE),
             pending_bw: None,
             bandwidth_kbps: None,
+            last_bandwidth_was_burst: false,
             bw_tick_count: 0,
             last_bracket_start_ms: None,
             last_netchar_result_ms: None,
@@ -200,6 +208,7 @@ impl AutoDetectManager {
                     self.pending_bw = Some(PendingBandwidth::AwaitingResults {
                         sequence,
                         since_ms: None,
+                        burst: false,
                     });
                     return Some(AutoDetectRequest::bw_stop_continuous(sequence));
                 }
@@ -270,6 +279,7 @@ impl AutoDetectManager {
         self.pending_bw = Some(PendingBandwidth::AwaitingResults {
             sequence,
             since_ms: Some(since_ms),
+            burst: true,
         });
         Some(AutoDetectRequest::bw_stop_continuous(sequence))
     }
@@ -373,14 +383,14 @@ impl AutoDetectManager {
                 byte_count,
                 ..
             } => {
-                let awaiting = matches!(
-                    self.pending_bw,
-                    Some(PendingBandwidth::AwaitingResults { sequence, .. }) if sequence == *sequence_number
-                );
-                if !awaiting {
-                    return AutoDetectOutcome::Unmatched;
-                }
+                let burst = match self.pending_bw {
+                    Some(PendingBandwidth::AwaitingResults { sequence, burst, .. }) if sequence == *sequence_number => {
+                        burst
+                    }
+                    _ => return AutoDetectOutcome::Unmatched,
+                };
                 self.pending_bw = None;
+                self.last_bandwidth_was_burst = burst;
                 // A transaction that completes without a usable figure clears the
                 // previous one rather than leaving it in place, so a run of failures
                 // withholds the result (see `build_netchar_result`) instead of
@@ -441,6 +451,19 @@ impl AutoDetectManager {
     /// is the caller's to judge.
     pub fn bandwidth_kbps(&self) -> Option<u32> {
         self.bandwidth_kbps
+    }
+
+    /// Whether the last completed bandwidth measurement was bracketed around a
+    /// single write (see [`Self::begin_bandwidth_measure()`]), rather than a
+    /// window of ticks (see [`Self::build_bandwidth_measure()`]).
+    ///
+    /// A bracketed measurement times a burst the link had to carry, so its
+    /// figure estimates what the link can carry. A window counts whatever
+    /// ordinary traffic the server happened to send in it, so its figure says
+    /// how much was sent, which is below the link's capacity unless the link
+    /// was full. `false` until a measurement completes.
+    pub fn last_bandwidth_was_burst(&self) -> bool {
+        self.last_bandwidth_was_burst
     }
 
     /// Discard probes older than `max_age_ms` to prevent unbounded growth, and

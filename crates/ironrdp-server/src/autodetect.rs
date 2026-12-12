@@ -49,6 +49,19 @@ pub struct AutoDetectHandles {
     /// figure sets it back to `u32::MAX`.
     pub bandwidth: Arc<AtomicU32>,
 
+    /// Latest bandwidth measured around a single large graphics write, in
+    /// kilobits per second, or `u32::MAX` until such a measurement completes.
+    ///
+    /// Such a measurement times a burst the link had to carry, so this figure
+    /// estimates what the link can carry. [`Self::bandwidth`] may instead come
+    /// from a window of ordinary traffic, which counts only what the server
+    /// happened to send in it (little while the screen is still), so it is no
+    /// capacity figure to compare outgoing traffic with. A window's measurement
+    /// leaves this figure alone; a measurement around a write without a usable
+    /// figure sets it back to `u32::MAX`. Bumps [`Self::bandwidth_generation`]
+    /// like any other bandwidth measurement.
+    pub burst_bandwidth: Arc<AtomicU32>,
+
     /// Pairs with [`Self::bandwidth`]: increments every time that figure is
     /// republished, since the figure itself repeats too often to be its own
     /// freshness signal. Load this with `Ordering::Acquire` to detect a fresh
@@ -69,6 +82,7 @@ impl Default for AutoDetectHandles {
             rtt: Arc::new(AtomicU32::new(u32::MAX)),
             baseline_rtt: Arc::new(AtomicU32::new(u32::MAX)),
             bandwidth: Arc::new(AtomicU32::new(u32::MAX)),
+            burst_bandwidth: Arc::new(AtomicU32::new(u32::MAX)),
             bandwidth_generation: Arc::new(AtomicU32::new(0)),
         }
     }
@@ -85,11 +99,15 @@ impl AutoDetectHandles {
                 self.rtt.store(rtt_ms, Ordering::Relaxed);
                 self.baseline_rtt.store(baseline_rtt_ms, Ordering::Relaxed);
             }
-            AutoDetectMeasurement::Bandwidth { bandwidth_kbps } => {
+            AutoDetectMeasurement::Bandwidth { bandwidth_kbps, burst } => {
                 // A measurement without a usable figure clears the published one rather than leave a stale figure
                 // the session no longer reports.
                 self.bandwidth
                     .store(bandwidth_kbps.unwrap_or(u32::MAX), Ordering::Relaxed);
+                if burst {
+                    self.burst_bandwidth
+                        .store(bandwidth_kbps.unwrap_or(u32::MAX), Ordering::Relaxed);
+                }
                 self.bandwidth_generation.fetch_add(1, Ordering::Release);
             }
             measurement => warn!(?measurement, "Unhandled auto-detect measurement"),

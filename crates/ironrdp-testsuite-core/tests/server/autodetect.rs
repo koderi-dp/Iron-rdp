@@ -422,6 +422,28 @@ fn complete_bracket(mgr: &mut AutoDetectManager, start: &AutoDetectRequest, now_
     answer_bracket(mgr, stop.sequence_number(), now_ms);
 }
 
+/// Only a measurement timed around a single write measured a burst the link had to carry; a
+/// window of ordinary traffic counts what the server happened to send in it.
+#[test]
+fn only_a_bracketed_measurement_counts_as_a_burst() {
+    let mut mgr = AutoDetectManager::new();
+    assert!(!mgr.last_bandwidth_was_burst(), "nothing measured yet");
+
+    let window = drive_bandwidth_start_and_stop(&mut mgr);
+    answer_bracket(&mut mgr, window, 20);
+    assert!(!mgr.last_bandwidth_was_burst(), "a window of ticks");
+
+    let start = mgr
+        .begin_bandwidth_measure(BW_BRACKET_MIN_BYTES, 10_000)
+        .expect("a large write is measured");
+    complete_bracket(&mut mgr, &start, 10_020);
+    assert!(mgr.last_bandwidth_was_burst(), "a measurement around one write");
+
+    let window = drive_bandwidth_start_and_stop(&mut mgr);
+    answer_bracket(&mut mgr, window, 20_000);
+    assert!(!mgr.last_bandwidth_was_burst(), "a window of ticks again");
+}
+
 #[test]
 fn a_large_write_is_bracketed_by_start_and_stop() {
     let mut mgr = AutoDetectManager::new();
@@ -621,6 +643,7 @@ fn autodetect_handles_default_to_no_measurement() {
     assert_eq!(handles.rtt.load(Ordering::Relaxed), u32::MAX);
     assert_eq!(handles.baseline_rtt.load(Ordering::Relaxed), u32::MAX);
     assert_eq!(handles.bandwidth.load(Ordering::Relaxed), u32::MAX);
+    assert_eq!(handles.burst_bandwidth.load(Ordering::Relaxed), u32::MAX);
     assert_eq!(handles.bandwidth_generation.load(Ordering::Acquire), 0);
 }
 
