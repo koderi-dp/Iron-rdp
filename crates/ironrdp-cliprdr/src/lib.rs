@@ -1674,9 +1674,11 @@ impl<R: Role> Cliprdr<R> {
             .contains(ClipboardGeneralCapabilityFlags::FILECLIP_NO_FILE_PATHS);
 
         let original_count = files.len();
+        // File names are the user's data: the logs give only their index.
         let validated_files: Vec<FileDescriptor> = files
             .into_iter()
-            .filter(|file| {
+            .enumerate()
+            .filter(|(index, file)| {
                 // Compute wire name length without allocating: the wire name is
                 // "relative_path\name" (or just "name" when there is no path).
                 let wire_len = match &file.relative_path {
@@ -1695,12 +1697,11 @@ impl<R: Role> Cliprdr<R> {
                 };
 
                 if file.name.is_empty() {
-                    warn!(name = %file.name, "Skipping file with empty name");
+                    warn!(index, "Skipping file with empty name");
                     false
                 } else if MAX_FILENAME_LEN < wire_len {
                     warn!(
-                        name = %file.name,
-                        path = ?file.relative_path,
+                        index,
                         wire_length = wire_len,
                         max_length = MAX_FILENAME_LEN,
                         "Skipping file with wire name exceeding maximum length"
@@ -1708,8 +1709,7 @@ impl<R: Role> Cliprdr<R> {
                     false
                 } else if file_clip_no_file_paths && wire_is_absolute {
                     warn!(
-                        name = %file.name,
-                        path = ?file.relative_path,
+                        index,
                         "Skipping file with absolute path (CB_FILECLIP_NO_FILE_PATHS is set)"
                     );
                     false
@@ -1717,6 +1717,7 @@ impl<R: Role> Cliprdr<R> {
                     true
                 }
             })
+            .map(|(_, file)| file)
             .collect();
 
         if validated_files.len() < original_count {

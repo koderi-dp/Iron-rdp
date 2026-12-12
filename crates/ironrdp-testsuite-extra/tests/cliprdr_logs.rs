@@ -124,3 +124,48 @@ fn a_remote_file_list_is_logged_without_its_names() {
         .count();
     assert_eq!(warnings, 2, "{events:?}");
 }
+
+// Local files that cannot be offered (a name too long for the wire, an absolute path) are left out.
+#[test]
+fn local_files_left_out_of_a_copy_are_logged_without_their_names() {
+    use ironrdp_cliprdr::pdu::{Capabilities, CapabilitySet, ClipboardProtocolVersion, GeneralCapabilitySet};
+
+    let events = Events::default();
+    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(events.clone()));
+
+    let mut cliprdr = CliprdrClient::new(Box::new(FileListBackend(Arc::default())));
+    let capabilities = ClipboardPdu::Capabilities(Capabilities {
+        capabilities: vec![CapabilitySet::General(GeneralCapabilitySet {
+            version: ClipboardProtocolVersion::V2,
+            general_flags: ClipboardGeneralCapabilityFlags::USE_LONG_FORMAT_NAMES
+                | ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED
+                | ClipboardGeneralCapabilityFlags::FILECLIP_NO_FILE_PATHS,
+        })],
+    });
+    for pdu in [capabilities, ClipboardPdu::MonitorReady] {
+        let _: Vec<_> = cliprdr.process(&ironrdp_core::encode_vec(&pdu).unwrap()).unwrap();
+    }
+    let _: Vec<_> = cliprdr.initiate_copy(&[]).unwrap().into();
+    let ok = ironrdp_core::encode_vec(&ClipboardPdu::FormatListResponse(FormatListResponse::Ok)).unwrap();
+    let _: Vec<_> = cliprdr.process(&ok).unwrap();
+
+    let files = vec![
+        FileDescriptor::new("kept.txt").with_file_size(1),
+        FileDescriptor::new(format!("private-{}", "x".repeat(300))).with_file_size(1),
+        FileDescriptor::new("private-absolute.txt").with_relative_path("C:\\private-dir"),
+    ];
+    let _: Vec<_> = cliprdr.initiate_file_copy(files).unwrap().into();
+
+    let events = events.0.lock().unwrap().clone();
+    for (level, fields) in &events {
+        assert!(
+            !fields.contains("private"),
+            "a file name was logged at {level}: {fields}"
+        );
+    }
+    let warnings = events
+        .iter()
+        .filter(|(level, _)| *level == tracing::Level::WARN)
+        .count();
+    assert_eq!(warnings, 2, "{events:?}");
+}
