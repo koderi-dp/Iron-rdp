@@ -2,7 +2,7 @@
 name = "ironrdp-egfx-native"
 version = "0.2.0"
 readme = "README.md"
-description = "Native H.264 decoders for the IronRDP graphics and video channels"
+description = "Native H.264 decoders and encoders for the IronRDP graphics and video channels"
 edition.workspace = true
 rust-version = "1.94"
 license.workspace = true
@@ -31,6 +31,8 @@ windows = { version = "0.62", features = [
     "Win32_Media_MediaFoundation",
     "Win32_Security",
     "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
 ] }
 
 [lints]

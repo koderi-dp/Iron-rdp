@@ -8,6 +8,7 @@ mod media_foundation;
 pub use media_foundation::test_support;
 #[cfg(windows)]
 pub use media_foundation::{
-    AdapterLuid, HardwareDecode, MediaFoundationH264Decoder, MediaFoundationOptions, PictureOutput, SharedNv12Picture,
-    YuvMatrix,
+    AdapterLuid, EncodedFrame, EncoderCapabilities, EncoderConfig, EncoderSelection, FrameSettings, HardwareDecode,
+    MediaFoundationH264Decoder, MediaFoundationH264Encoder, MediaFoundationOptions, PictureOutput, QpControl,
+    RefinementProbe, SharedNv12Picture, YuvMatrix,
 };

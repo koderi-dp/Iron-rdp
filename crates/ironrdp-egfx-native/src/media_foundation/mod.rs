@@ -1,5 +1,6 @@
 //! H.264 decoding with the Media Foundation decoder transform.
 
+mod encoder;
 mod shared;
 
 use core::time::Duration;
@@ -57,6 +58,10 @@ fn coefficients(matrix: YuvMatrix) -> (i32, i32, [i32; 4]) {
     }
 }
 
+pub use encoder::{
+    EncodedFrame, EncoderCapabilities, EncoderConfig, EncoderSelection, FrameSettings, MediaFoundationH264Encoder,
+    QpControl, RefinementProbe,
+};
 pub use shared::{AdapterLuid, SharedNv12Picture};
 
 enum Command {

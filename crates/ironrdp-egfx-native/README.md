@@ -22,4 +22,18 @@ The transform lives on a worker thread initialized for the multithreaded apartme
 is `Send` and can be used from any thread. Windows editions without the Media Feature Pack have no
 decoder; creating one then fails.
 
-Other platforms currently have no native decoder.
+`MediaFoundationH264Encoder` encodes Direct3D 11 BGRA textures to Annex B H.264 for a graphics
+pipeline server, without reading the picture back on the hardware path:
+
+- The GPU's encoder transform on the texture's adapter (found with `MFTEnum2` and the adapter's
+  LUID), else Microsoft's software encoder (`CLSID_MSH264EncoderMFT`), as `EncoderSelection` says.
+- The Direct3D 11 video processor converts BGRA to NV12 with BT.709 full range, which MS-RDPEGFX
+  clients apply; the media types say so too.
+- Low-latency mode, no B-frames, an endless GOP (key frames at the start and on request), SPS and
+  PPS in band, and a quantiser chosen per frame where the encoder allows it (`QpControl`).
+- Asynchronous (hardware) transforms are driven through their events; each call returns the access
+  unit of the picture it was given. `EncoderCapabilities` reports what the transform accepted.
+
+The encoder starts Media Foundation on the thread that creates it and must be used there.
+
+Other platforms currently have no native decoder or encoder.
