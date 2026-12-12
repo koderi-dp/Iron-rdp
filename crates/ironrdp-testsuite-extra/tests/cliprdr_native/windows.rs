@@ -397,3 +397,52 @@ fn file_group_descriptor_round_trips() {
     assert_eq!(decode_file_group_descriptor(&data).unwrap(), files);
     assert!(decode_file_group_descriptor(&data[..100]).is_none());
 }
+
+#[derive(Debug)]
+struct NoMessages;
+
+impl ironrdp_cliprdr::backend::ClipboardMessageProxy for NoMessages {
+    fn send_clipboard_message(&self, _message: ironrdp_cliprdr::backend::ClipboardMessage) {}
+}
+
+/// The first clipboards of a process, created on several threads at once, all start: each thread
+/// finds the window class missing and registers it, and only one registration can win.
+///
+/// Creating a clipboard only adds a clipboard listener (no OLE without file transfer, and no
+/// session): the clipboard's contents are neither read nor changed.
+#[test]
+fn clipboards_created_at_once_on_several_threads_all_start() {
+    use std::sync::{Arc, Barrier};
+
+    use ironrdp_cliprdr_native::WinClipboard;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleA;
+    use windows::Win32::UI::WindowsAndMessaging::UnregisterClassA;
+    use windows::core::s;
+
+    const THREADS: usize = 16;
+
+    for _ in 0..20 {
+        // Starts from an unregistered class; fails harmlessly while a clipboard of another test
+        // still has a window of it.
+        // SAFETY: Plain WinAPI call.
+        let instance = unsafe { GetModuleHandleA(None) }.unwrap();
+        // SAFETY: `instance` is this module's handle and the class name is null-terminated.
+        let _ = unsafe { UnregisterClassA(s!("IronRDPClipboardMonitor"), Some(instance.into())) };
+
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let mut threads = Vec::with_capacity(THREADS);
+        for _ in 0..THREADS {
+            let barrier = Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                WinClipboard::new(NoMessages)
+                    .map(drop)
+                    .map_err(|error| error.to_string())
+            }));
+        }
+
+        for thread in threads {
+            assert_eq!(thread.join().unwrap(), Ok(()));
+        }
+    }
+}

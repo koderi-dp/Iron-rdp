@@ -27,7 +27,9 @@ use ironrdp_cliprdr::pdu::{
 };
 use tracing::{debug, warn};
 pub use windows::Win32::Foundation::HWND;
-use windows::Win32::Foundation::{CLIPBRD_E_CANT_OPEN, E_ACCESSDENIED, FALSE, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{
+    CLIPBRD_E_CANT_OPEN, E_ACCESSDENIED, ERROR_CLASS_ALREADY_EXISTS, FALSE, LPARAM, LRESULT, WPARAM,
+};
 use windows::Win32::System::Com::{APTTYPE, APTTYPE_MAINSTA, APTTYPE_STA, APTTYPEQUALIFIER, CoGetApartmentType};
 use windows::Win32::System::DataExchange::AddClipboardFormatListener;
 use windows::Win32::System::LibraryLoader::GetModuleHandleA;
@@ -247,8 +249,12 @@ impl WinClipboard {
 
             // SAFETY: low-level WinAPI call
             let atom = unsafe { RegisterClassA(&wc) };
+            // Another thread may have registered the class since it was looked up.
             if atom == 0 {
-                return Err(WinCliprdrError::from(Error::from_thread()));
+                let error = Error::from_thread();
+                if error.code() != ERROR_CLASS_ALREADY_EXISTS.to_hresult() {
+                    return Err(WinCliprdrError::from(error));
+                }
             }
         }
 
