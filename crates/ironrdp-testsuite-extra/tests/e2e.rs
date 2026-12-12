@@ -11272,6 +11272,25 @@ async fn udp_states(
     client_udp: bool,
     until: impl Fn(&ironrdp_client::rdp::UdpTransportState) -> bool,
 ) -> Result<Vec<ironrdp_client::rdp::UdpTransportState>, String> {
+    udp_states_and_round_trip(server_udp, client_udp, until, false)
+        .await
+        .map(|(states, _)| states)
+}
+
+/// As [`udp_states`]; with `until_round_trip`, it goes on past the state `until` accepts until the client also
+/// handed out its tunnel's statistics, and returns the round trip they reported then.
+async fn udp_states_and_round_trip(
+    server_udp: ServerUdp,
+    client_udp: bool,
+    until: impl Fn(&ironrdp_client::rdp::UdpTransportState) -> bool,
+    until_round_trip: bool,
+) -> Result<
+    (
+        Vec<ironrdp_client::rdp::UdpTransportState>,
+        Option<ironrdp_client::rdp::RttStats>,
+    ),
+    String,
+> {
     use ironrdp_client::config::{ConfigBuilder, Destination};
     use ironrdp_client::rdp::{RdpClient, RdpOutputEvent};
 
@@ -11333,6 +11352,8 @@ async fn udp_states(
         let client_task = tokio::task::spawn_local(client.run());
 
         let mut states = Vec::new();
+        let mut state_seen = false;
+        let mut round_trip = None;
         let mut connected_at: Option<tokio::time::Instant> = None;
         let seen = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
@@ -11345,9 +11366,15 @@ async fn udp_states(
                 };
                 match event.expect("the client is running") {
                     RdpOutputEvent::UdpTransport(state) => {
-                        let done = until(&state);
+                        state_seen |= until(&state);
                         states.push(state);
-                        if done {
+                        if state_seen && (!until_round_trip || round_trip.is_some()) {
+                            return Ok(());
+                        }
+                    }
+                    RdpOutputEvent::UdpTransportStats(handle) => {
+                        round_trip = Some(handle.round_trip());
+                        if state_seen && until_round_trip {
                             return Ok(());
                         }
                     }
@@ -11382,7 +11409,7 @@ async fn udp_states(
         handle.quit("UDP state test complete").unwrap();
         server_task.await.unwrap();
         match seen {
-            Ok(Ok(())) => Ok(states),
+            Ok(Ok(())) => Ok((states, round_trip.flatten())),
             Ok(Err(error)) => Err(error),
             Err(_) => Err(format!("the expected state did not come; got {states:?}")),
         }
@@ -11407,6 +11434,29 @@ async fn the_client_reports_its_udp_tunnel_coming_up() {
             [UdpTransportState::SettingUp, UdpTransportState::Established] | [UdpTransportState::Established]
         ),
         "{states:?}"
+    );
+}
+
+// The client hands the embedder a handle to its tunnel's statistics with the tunnel; the round trip it reports
+// has the RDP-UDP handshake's sample at least.
+#[tokio::test]
+async fn the_client_hands_out_its_udp_tunnels_round_trip() {
+    use ironrdp_client::rdp::UdpTransportState;
+
+    let (states, round_trip) = udp_states_and_round_trip(
+        ServerUdp::OnTheListeningPort,
+        true,
+        |s| *s == UdpTransportState::Established,
+        true,
+    )
+    .await
+    .expect("the client connects and hands out its tunnel's statistics");
+    assert!(states.contains(&UdpTransportState::Established), "{states:?}");
+    let round_trip = round_trip.expect("the tunnel is up while the handle is read");
+    assert!(round_trip.samples >= 1, "{round_trip:?}");
+    assert!(
+        round_trip.smoothed.is_some_and(|rtt| rtt < Duration::from_secs(1)),
+        "{round_trip:?}"
     );
 }
 

@@ -63,6 +63,10 @@ use ironrdp_rdpei::pdu::{CsReadyFlags, RdpInputProtocolVersion, TouchEventPdu};
 use ironrdp_rdpei::{RdpeiClient, RdpeiInputState};
 #[cfg(feature = "location")]
 use ironrdp_rdpel::client::LocationClient;
+#[cfg(feature = "udp")]
+pub use ironrdp_rdpeudp::RttStats;
+#[cfg(feature = "udp")]
+pub use ironrdp_rdpeudp_tokio::UdpTransportStats;
 use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{
     ActiveStage, ActiveStageBuilder, ActiveStageOutput, GracefulDisconnectReason, SessionError, SessionErrorExt as _,
@@ -294,6 +298,13 @@ pub enum RdpOutputEvent {
     /// then whenever it changes during the session: a bootstrap running alongside the session ends, the channels
     /// move onto the tunnel, or the tunnel closes before they did.
     UdpTransport(UdpTransportState),
+    /// A handle to the UDP tunnel's statistics (its round trip), for diagnostics and user interfaces.
+    ///
+    /// Sent after each [`RdpOutputEvent::UdpTransport`] that reports a tunnel up
+    /// ([`UdpTransportState::Established`] or [`UdpTransportState::InUse`]). The handle reports nothing once
+    /// that tunnel has closed; a later tunnel comes with a handle of its own.
+    #[cfg(feature = "udp")]
+    UdpTransportStats(UdpTransportStats),
     /// Server Save Session Info notification.
     ///
     /// The PDU can contain sensitive session data, so this event does not expose its contents.
@@ -1898,6 +1909,13 @@ impl RdpClient {
                 self.emit_user_initiated_termination();
                 break;
             }
+            #[cfg(feature = "udp")]
+            if let Some(stats) = udp_tunnel.stats()
+                && !self.send_output_event(RdpOutputEvent::UdpTransportStats(stats)).await
+            {
+                self.emit_user_initiated_termination();
+                break;
+            }
             if reconnect_attempt == 0 {
                 if let Some(monitor_layout) = connection_result.monitor_layout.as_ref()
                     && !self
@@ -3453,6 +3471,12 @@ pub(crate) struct UdpTunnel {
 }
 
 impl UdpTunnel {
+    /// A handle to the tunnel's statistics, while there is a tunnel.
+    #[cfg(feature = "udp")]
+    fn stats(&self) -> Option<UdpTransportStats> {
+        self.transport.as_ref().map(ironrdp_rdpeudp_tokio::UdpTransport::stats)
+    }
+
     /// The state to report at the start of the session.
     fn state(&self) -> UdpTransportState {
         #[cfg(feature = "udp")]
@@ -5411,6 +5435,18 @@ async fn active_session(
                     GracefulDisconnectReason::UserInitiated,
                 ));
             }
+            if let Some(stats) = udp_tunnel.stats()
+                && !send_active_output_event(
+                    output_event_sender,
+                    RdpOutputEvent::UdpTransportStats(stats),
+                    close_receiver,
+                )
+                .await?
+            {
+                return Ok(RdpControlFlow::TerminatedGracefully(
+                    GracefulDisconnectReason::UserInitiated,
+                ));
+            }
         }
         let shutting_down = graceful_shutdown_sent && initial_outputs.is_none();
         let resize_deadline = resize_queue.deadline();
@@ -5641,6 +5677,17 @@ async fn active_session(
                             && !send_active_output_event(
                                 output_event_sender,
                                 RdpOutputEvent::UdpTransport(state),
+                                close_receiver,
+                            )
+                            .await?
+                        {
+                            break 'outer GracefulDisconnectReason::UserInitiated;
+                        }
+                        if state == Some(UdpTransportState::Established)
+                            && let Some(stats) = udp_tunnel.stats()
+                            && !send_active_output_event(
+                                output_event_sender,
+                                RdpOutputEvent::UdpTransportStats(stats),
                                 close_receiver,
                             )
                             .await?
