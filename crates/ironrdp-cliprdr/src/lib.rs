@@ -323,6 +323,26 @@ pub(crate) fn sanitize_file_path(filename: &str) -> Option<SanitizedPath> {
     Some(SanitizedPath { name, relative_path })
 }
 
+/// Whether `sanitized` only splits `original` (trailing NUL padding aside) into its directory and
+/// name, with `\` or `/` between the components.
+fn is_split_of(original: &str, sanitized: &SanitizedPath) -> bool {
+    let original = original.trim_end_matches('\0');
+    let Some(directory) = &sanitized.relative_path else {
+        return original == sanitized.name;
+    };
+    let Some(rest) = original.strip_suffix(sanitized.name.as_str()) else {
+        return false;
+    };
+    let Some(original_directory) = rest.strip_suffix(['\\', '/']) else {
+        return false;
+    };
+    original_directory.len() == directory.len()
+        && original_directory
+            .chars()
+            .zip(directory.chars())
+            .all(|(a, b)| a == b || (matches!(a, '\\' | '/') && b == '\\'))
+}
+
 /// Strips absolute path prefixes from the component list.
 ///
 /// Handles:
@@ -1906,31 +1926,19 @@ impl<R: Role> SvcProcessor for Cliprdr<R> {
                                 // Sanitize file paths to prevent path traversal attacks while
                                 // preserving safe relative directory structure.
                                 // A malicious remote could send names like "../../../etc/passwd".
-                                for file in &mut file_list.files {
+                                // File names are the user's data: the logs give only their index.
+                                for (index, file) in file_list.files.iter_mut().enumerate() {
                                     if let Some(sanitized) = sanitize_file_path(&file.name) {
-                                        // Compare components directly to detect changes
-                                        // without allocating a combined wire name string.
-                                        let changed = file.name != sanitized.name
-                                            || match (&file.relative_path, &sanitized.relative_path) {
-                                                (None, None) => false,
-                                                (Some(a), Some(b)) => a != b,
-                                                _ => true,
-                                            };
-                                        if changed {
-                                            warn!(
-                                                original = %file.name,
-                                                sanitized_name = %sanitized.name,
-                                                sanitized_path = ?sanitized.relative_path,
-                                                "Sanitized potentially dangerous file path from remote"
-                                            );
+                                        // A file in a copied folder comes as "folder\name" and is only
+                                        // split into its directory and name; anything else that changed
+                                        // was dropped from what the remote sent.
+                                        if !is_split_of(&file.name, &sanitized) {
+                                            warn!(index, "Sanitized potentially dangerous file path from remote");
                                         }
                                         file.name = sanitized.name;
                                         file.relative_path = sanitized.relative_path;
                                     } else {
-                                        warn!(
-                                            original = %file.name,
-                                            "Rejecting file with invalid name from remote"
-                                        );
+                                        warn!(index, "Rejecting file with invalid name from remote");
                                         file.name = String::from("unnamed_file");
                                         file.relative_path = None;
                                     }
