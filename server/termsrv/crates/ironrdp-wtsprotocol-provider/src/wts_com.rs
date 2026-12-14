@@ -1923,12 +1923,6 @@ impl IWRdsProtocolListener_Impl for ComProtocolListener_Impl {
 
                     let connection_entry = listener.create_connection_with_id(incoming.connection_id);
                     let connection_callback_slot = Arc::new(Mutex::new(None));
-                    let connection: IWRdsProtocolConnection = ComProtocolConnection::new(
-                        Arc::clone(&connection_entry),
-                        Arc::clone(&connection_callback_slot),
-                        control_bridge.clone(),
-                    )
-                    .into();
 
                     // Start the RDP server immediately so the client's X224 handshake is processed.
                     // RDS may call AcceptConnection later; the companion returns ConnectionReady
@@ -1945,12 +1939,17 @@ impl IWRdsProtocolListener_Impl for ComProtocolListener_Impl {
                         );
                     }
 
-                    match control_bridge.get_connection_credentials(incoming.connection_id) {
-                        Ok(Some(credentials)) => {
+                    // The connection keeps what this fetch returned: the companion may hand the
+                    // credentials out only once, and TermService asks for them several times.
+                    let credentials = match control_bridge.get_connection_credentials(incoming.connection_id) {
+                        Ok(Some((username, domain, password))) => {
                             debug_log_line(&format!(
                                 "OnConnected credential gate satisfied connection_id={} user={} domain={}",
-                                incoming.connection_id, credentials.0, credentials.1,
+                                incoming.connection_id, username, domain,
                             ));
+                            let (winlogon_username, winlogon_domain) =
+                                normalize_winlogon_credentials(&username, &domain);
+                            (winlogon_username, winlogon_domain, password)
                         }
                         Ok(None) => {
                             debug_log_line(&format!(
@@ -1968,7 +1967,15 @@ impl IWRdsProtocolListener_Impl for ComProtocolListener_Impl {
                             let _ = control_bridge.close_connection(incoming.connection_id);
                             continue;
                         }
-                    }
+                    };
+
+                    let connection: IWRdsProtocolConnection = ComProtocolConnection::new(
+                        Arc::clone(&connection_entry),
+                        Arc::clone(&connection_callback_slot),
+                        control_bridge.clone(),
+                        Some(credentials),
+                    )
+                    .into();
 
                     let mut settings = default_connection_settings(&listener_name);
                     enable_connection_autologon(&mut settings);
@@ -2132,6 +2139,7 @@ impl IWRdsProtocolListener_Impl for ComProtocolListener_Impl {
                     Arc::clone(&bootstrap_connection),
                     Arc::clone(&connection_callback_slot),
                     control_bridge,
+                    None,
                 )
                 .into();
 
@@ -2632,6 +2640,7 @@ impl ComProtocolConnection {
         inner: Arc<ProtocolConnection>,
         connection_callback: Arc<Mutex<Option<AgileReference<IWRdsProtocolConnectionCallback>>>>,
         control_bridge: ProviderControlBridge,
+        credentials: Option<(String, String, String)>,
     ) -> Self {
         Self {
             inner,
@@ -2643,7 +2652,7 @@ impl ComProtocolConnection {
             idd_driver_load_notified: AtomicBool::new(false),
             driver_handle_raw: AtomicUsize::new(0),
             ready_notified: Mutex::new(false),
-            cached_credentials: Mutex::new(None),
+            cached_credentials: Mutex::new(credentials),
             last_input_time: Mutex::new(0),
             video_handle: Mutex::new(None),
             session_impersonation_token: Mutex::new(None),
@@ -3939,30 +3948,6 @@ impl ComProtocolConnection {
         ])
     }
 
-    fn fetch_and_cache_connection_credentials(
-        &self,
-        connection_id: u32,
-        source: &'static str,
-    ) -> windows_core::Result<Option<(String, String, String)>> {
-        let Some((username, domain, password)) = self.control_bridge.get_connection_credentials(connection_id)? else {
-            debug_log_line(&format!(
-                "fetch_and_cache_connection_credentials none connection_id={connection_id} source={source}",
-            ));
-            return Ok(None);
-        };
-
-        let (winlogon_username, winlogon_domain) = normalize_winlogon_credentials(&username, &domain);
-        let credentials = (winlogon_username, winlogon_domain, password);
-        *self.cached_credentials.lock() = Some(credentials.clone());
-
-        debug_log_line(&format!(
-            "fetch_and_cache_connection_credentials cached connection_id={connection_id} source={source} user={} domain={}",
-            credentials.0, credentials.1,
-        ));
-
-        Ok(Some(credentials))
-    }
-
     fn cached_connection_credentials(&self) -> Option<(String, String, String)> {
         self.cached_credentials.lock().clone()
     }
@@ -3972,10 +3957,15 @@ impl ComProtocolConnection {
         connection_id: u32,
         source: &'static str,
     ) -> windows_core::Result<Option<(String, String, String)>> {
-        match self.cached_connection_credentials() {
-            Some(credentials) => Ok(Some(credentials)),
-            None => self.fetch_and_cache_connection_credentials(connection_id, source),
+        // The listener fetched the credentials once before announcing the connection; asking the
+        // companion again would race with it forgetting them.
+        let credentials = self.cached_connection_credentials();
+        if credentials.is_none() {
+            debug_log_line(&format!(
+                "connection_credentials none connection_id={connection_id} source={source}",
+            ));
         }
+        Ok(credentials)
     }
 
     fn release_connection_callback(&self) {
@@ -5583,7 +5573,7 @@ mod native_channel_tests {
             inner.notify_session_id(session_id).expect("assign the session");
         }
 
-        ComProtocolConnection::new(inner, Arc::new(Mutex::new(None)), bridge).into()
+        ComProtocolConnection::new(inner, Arc::new(Mutex::new(None)), bridge, None).into()
     }
 
     fn open_command(endpoint_name: &str, static_channel: bool) -> ProviderCommand {
@@ -5718,6 +5708,7 @@ mod native_channel_tests {
             let (notifications, incoming) = mpsc::channel();
             let companion = thread::spawn(move || {
                 let mut offered = false;
+                let mut credentials_handed_out = false;
                 loop {
                     // SAFETY: `pipe` owns the live named pipe server handle.
                     if let Err(error) = unsafe { ConnectNamedPipe(HANDLE(pipe.as_raw_handle()), None) } {
@@ -5746,13 +5737,18 @@ mod native_channel_tests {
                         ProviderCommand::AcceptConnection { connection_id } => {
                             ServiceEvent::ConnectionReady { connection_id }
                         }
-                        ProviderCommand::GetConnectionCredentials { connection_id } => {
+                        // Like the companion, which forgets the credentials once it has handed them out.
+                        ProviderCommand::GetConnectionCredentials { connection_id } if !credentials_handed_out => {
+                            credentials_handed_out = true;
                             ServiceEvent::ConnectionCredentials {
                                 connection_id,
                                 username: "test-user".to_owned(),
                                 domain: String::new(),
                                 password: "test-password".to_owned(),
                             }
+                        }
+                        ProviderCommand::GetConnectionCredentials { connection_id } => {
+                            ServiceEvent::NoCredentials { connection_id }
                         }
                         other => panic!("unexpected listener command: {other:?}"),
                     };
@@ -5818,6 +5814,36 @@ mod native_channel_tests {
         assert_eq!(released, Ok(()), "Close must release the callback before StopListen");
     }
 
+    // oracle: mutant the connection asks the companion again, which hands the credentials out only once,
+    // and TermService's later GetUserCredentials finds none.
+    #[test]
+    fn credentials_fetched_before_the_announcement_serve_every_later_request() {
+        let _com = ComInitGuard::new();
+        let probe = NativeListenerProbe::start(false);
+        let connection = probe
+            .ready
+            .recv_timeout(COMMAND_TIMEOUT)
+            .expect("the listener dispatches an incoming connection")
+            .resolve()
+            .expect("resolve the connection in this apartment");
+
+        let mut results = Vec::new();
+        for _ in 0..2 {
+            let mut credentials = super::WTS_USER_CREDENTIAL::default();
+            // SAFETY: The connection is live and the output is a writable structure.
+            let result = unsafe { connection.GetUserCredentials(&mut credentials) }.map(|()| {
+                let name_length = credentials.UserName.iter().position(|unit| *unit == 0).unwrap_or(0);
+                String::from_utf16_lossy(&credentials.UserName[..name_length])
+            });
+            results.push(result.map_err(|error| error.code()));
+        }
+        // SAFETY: The connection was received from the listener and is still owned by this test.
+        unsafe { connection.Close() }.expect("close the connection");
+
+        probe.stop();
+        assert_eq!(results, [Ok("test-user".to_owned()), Ok("test-user".to_owned())]);
+    }
+
     // oracle: spec IWRdsProtocolListenerCallback::OnConnected, pCallback: closing a connection releases
     // its callback even when the native listener closes it before returning that callback.
     #[test]
@@ -5848,7 +5874,7 @@ mod native_channel_tests {
             Arc::new(crate::SessionRegistry::default()),
         ));
         let connection: IWRdsProtocolConnection =
-            ComProtocolConnection::new(inner, Arc::clone(&callback_slot), no_companion()).into();
+            ComProtocolConnection::new(inner, Arc::clone(&callback_slot), no_companion(), None).into();
         let connection = AgileReference::new(&connection).expect("share the connection across apartments");
         let (ready, _ready) = mpsc::channel();
         let (broken, _broken) = mpsc::channel();
@@ -5930,7 +5956,7 @@ mod native_channel_tests {
             1,
             Arc::new(crate::SessionRegistry::default()),
         ));
-        let connection = ComProtocolConnection::new(inner, Arc::new(Mutex::new(None)), companion.bridge.clone());
+        let connection = ComProtocolConnection::new(inner, Arc::new(Mutex::new(None)), companion.bridge.clone(), None);
         if authenticated {
             *connection.cached_credentials.lock() =
                 Some(("test-user".to_owned(), String::new(), "test-password".to_owned()));
@@ -6600,7 +6626,7 @@ mod native_channel_tests {
             1,
             Arc::new(crate::SessionRegistry::default()),
         ));
-        let connection = ComProtocolConnection::new(inner, Arc::new(Mutex::new(None)), companion.bridge);
+        let connection = ComProtocolConnection::new(inner, Arc::new(Mutex::new(None)), companion.bridge, None);
         *connection.cached_credentials.lock() =
             Some(("test-user".to_owned(), String::new(), "test-password".to_owned()));
         let connection: IWRdsProtocolConnection = connection.into();
