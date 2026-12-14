@@ -5571,10 +5571,11 @@ impl IWRdsProtocolConnection_Impl for ComProtocolConnection_Impl {
         }
 
         if *_querytype == WTS_QUERY_AUDIOENUM_DLL {
-            // `wtsdefs.h`: used by audio enumeration / Media Foundation components.
-            // We don't provide an audio-enum helper DLL; return an empty string.
-            let empty_w: [u16; 1] = [0];
-            let bytes = size_of::<u16>();
+            // `wtsdefs.h`: the component that enumerates the session's audio endpoints.
+            // Windows' own listener names `rdpendp.dll` (its `AudioEnumeratorDll` value), which adds
+            // the "Remote Audio" device to the session. With an empty name the session has no device.
+            let name_w: Vec<u16> = "rdpendp.dll".encode_utf16().chain(core::iter::once(0)).collect();
+            let bytes = name_w.len() * size_of::<u16>();
 
             // SAFETY: CoTaskMemAlloc returns a valid pointer or null; TermService is responsible for freeing.
             let mem = unsafe { CoTaskMemAlloc(bytes) };
@@ -5584,14 +5585,14 @@ impl IWRdsProtocolConnection_Impl for ComProtocolConnection_Impl {
 
             // SAFETY: `mem` is at least `bytes` bytes.
             unsafe {
-                core::ptr::copy_nonoverlapping(empty_w.as_ptr(), mem.cast::<u16>(), empty_w.len());
+                core::ptr::copy_nonoverlapping(name_w.as_ptr(), mem.cast::<u16>(), name_w.len());
             }
 
             first.Type = WTS_VALUE_TYPE_STRING;
-            first.u.strVal.size = 1;
+            first.u.strVal.size = u32::try_from(name_w.len()).unwrap_or(0);
             first.u.strVal.pstrVal = PWSTR(mem.cast());
 
-            debug_log_line("IWRdsProtocolConnection::QueryProperty WTS_QUERY_AUDIOENUM_DLL -> ''");
+            debug_log_line("IWRdsProtocolConnection::QueryProperty WTS_QUERY_AUDIOENUM_DLL -> 'rdpendp.dll'");
             return Ok(());
         }
 
