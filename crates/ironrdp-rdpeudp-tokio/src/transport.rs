@@ -296,6 +296,25 @@ impl UdpTransportSender {
     }
 }
 
+/// Traffic counters of one [`UdpTransport`], for diagnostics and user interfaces.
+///
+/// Every counter starts at zero when the transport's socket starts the handshake and only grows
+/// for the life of that transport; a new transport starts again at zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UdpTrafficStats {
+    /// Bytes of every datagram the transport's socket received, counted as the UDP payload the
+    /// socket handed over: RDP-UDP headers, acknowledgements, handshake datagrams and datagrams
+    /// that were then dropped as unusable included; IP and UDP headers not.
+    pub bytes_received: u64,
+    /// Bytes of every datagram the transport's socket sent, counted the same way: the UDP payload
+    /// handed to the socket, handshake padding, acknowledgements, keep-alives and retransmissions
+    /// included; IP and UDP headers not.
+    pub bytes_sent: u64,
+    /// Data packets sent again because they were declared lost, on every protocol version
+    /// (see [`RdpeudpConnection::retransmits`]).
+    pub retransmits: u64,
+}
+
 /// Read-only statistics of a [`UdpTransport`], for diagnostics and user interfaces.
 ///
 /// Cheap to clone and to keep: it does not keep the transport alive, and reports nothing once
@@ -311,11 +330,22 @@ impl UdpTransportStats {
         let shared = shared.lock().ok()?;
         (!shared.closed).then_some(shared.rtt)
     }
+
+    /// The transport's traffic so far (published by the transport's driver as datagrams come and
+    /// go); `None` once the transport has closed.
+    pub fn traffic(&self) -> Option<UdpTrafficStats> {
+        let shared = self.0.upgrade()?;
+        let shared = shared.lock().ok()?;
+        (!shared.closed).then_some(shared.traffic)
+    }
 }
 
 impl core::fmt::Debug for UdpTransportStats {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_tuple("UdpTransportStats").field(&self.round_trip()).finish()
+        f.debug_struct("UdpTransportStats")
+            .field("round_trip", &self.round_trip())
+            .field("traffic", &self.traffic())
+            .finish()
     }
 }
 
@@ -876,7 +906,9 @@ async fn accept_udp_after_initial_datagram<S: DatagramIo>(
     let shared = Arc::new(Mutex::new(SharedIo::new()));
     let connected_notify = Arc::new(Notify::new());
 
-    let driver = Driver::new(socket, conn, Arc::clone(&shared), Arc::clone(&connected_notify));
+    let mut driver = Driver::new(socket, conn, Arc::clone(&shared), Arc::clone(&connected_notify));
+    // The SYN was taken off the socket before the driver existed.
+    driver.count_received(initial_datagram.len());
     // Guarded from here on, so the TLS and tunnel steps below abort the driver
     // if they fail rather than detaching it.
     let mut driver_handle = AbortOnDrop::new(tokio::spawn(async move { driver.run().await }));

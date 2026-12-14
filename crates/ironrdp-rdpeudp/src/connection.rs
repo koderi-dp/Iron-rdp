@@ -427,6 +427,7 @@ pub struct RdpeudpConnection {
     /// The pending acknowledgement is being sent because the delayed-ACK timer fired (MS-RDPEUDP 3.1.6.3).
     v1_ack_delayed: bool,
     /// Diagnostics: retransmitted Source Packets, ACKs sent, datagrams and Source Packets received.
+    /// `retransmits` is kept on every wire format (`try_retransmit` serves both).
     v1_stats: V1Counters,
 }
 
@@ -1004,6 +1005,14 @@ impl RdpeudpConnection {
     /// Negotiated MTU (maximum payload per packet), if handshake is complete.
     pub fn mtu(&self) -> Option<u16> {
         self.params.as_ref().map(|p| p.mtu)
+    }
+
+    /// How many data packets this connection has retransmitted, on every
+    /// protocol version: MS-RDPEUDP version 1 and 2 Source Packets and
+    /// MS-RDPEUDP2 data packets alike. Handshake datagrams sent again are not
+    /// counted. Starts at zero and only grows.
+    pub fn retransmits(&self) -> u64 {
+        self.v1_stats.retransmits
     }
 
     /// Diagnostics for the MS-RDPEUDP version 1/2 data path; `None` on MS-RDPEUDP2.

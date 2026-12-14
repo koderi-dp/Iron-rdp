@@ -16,6 +16,8 @@ use ironrdp_rdpeudp::RttStats;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tracing::{debug, trace};
 
+use crate::transport::UdpTrafficStats;
+
 /// How many undelivered bytes may pile up in `SharedIo::write_buf` before
 /// `AsyncWrite::poll_write` stops accepting more.
 ///
@@ -84,6 +86,9 @@ pub(crate) struct SharedIo {
 
     /// The connection's round trip, as the driver last published it.
     pub(crate) rtt: RttStats,
+
+    /// The transport's traffic counters, as the driver last published them.
+    pub(crate) traffic: UdpTrafficStats,
 }
 
 impl SharedIo {
@@ -99,6 +104,7 @@ impl SharedIo {
             error: None,
             closed: false,
             rtt: RttStats::default(),
+            traffic: UdpTrafficStats::default(),
         }
     }
 

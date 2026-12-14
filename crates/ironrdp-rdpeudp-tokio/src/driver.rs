@@ -25,6 +25,7 @@ use tracing::{debug, info, trace};
 
 use crate::error::{DriverError, DriverErrorExt as _, DriverErrorKind};
 use crate::stream::SharedIo;
+use crate::transport::UdpTrafficStats;
 
 pub(crate) trait DatagramIo: Send + Sync + 'static {
     fn local_addr(&self) -> Option<SocketAddr>;
@@ -98,6 +99,11 @@ pub(crate) struct Driver<S: DatagramIo> {
     stream_released: bool,
     /// The round trip last published to `shared`.
     published_rtt: RttStats,
+    /// Datagram bytes this driver's socket sent and received so far; the
+    /// retransmits are read from the connection when published.
+    traffic: UdpTrafficStats,
+    /// The traffic last published to `shared`.
+    published_traffic: UdpTrafficStats,
 }
 
 impl<S: DatagramIo> Driver<S> {
@@ -118,7 +124,15 @@ impl<S: DatagramIo> Driver<S> {
             pending_write: None,
             stream_released: false,
             published_rtt: RttStats::default(),
+            traffic: UdpTrafficStats::default(),
+            published_traffic: UdpTrafficStats::default(),
         }
+    }
+
+    /// Counts a datagram of `len` bytes received on this driver's socket by
+    /// someone else before the driver started (the server's initial SYN).
+    pub(crate) fn count_received(&mut self, len: usize) {
+        self.traffic.bytes_received = self.traffic.bytes_received.saturating_add(as_u64(len));
     }
 
     /// Run the driver event loop until the connection closes or errors.
@@ -202,6 +216,7 @@ impl<S: DatagramIo> Driver<S> {
                 result = self.socket.recv(&mut self.recv_buf), if has_room => {
                     let n = result.map_err(|error| DriverError::socket("receive datagram", error))?;
                     trace!(len = n, "Received datagram");
+                    self.count_received(n);
                     let now = self.clock.now();
 
                     // handle_datagram takes &mut [u8] for in-place prefix byte swap
@@ -283,7 +298,7 @@ impl<S: DatagramIo> Driver<S> {
             // being closed, so this is safe to call unconditionally rather
             // than threading it through every branch that might free room.
             self.flush_pending_write().await?;
-            self.publish_rtt();
+            self.publish_stats();
 
             if self.conn.is_closed() {
                 // Propagate close to the stream side
@@ -297,16 +312,20 @@ impl<S: DatagramIo> Driver<S> {
         }
     }
 
-    /// Copies the connection's round trip to `shared` for the transport's statistics handle, when
-    /// it changed (a new sample, or a new retransmission timeout).
-    fn publish_rtt(&mut self) {
+    /// Copies the connection's round trip and the traffic counters to `shared` for the transport's
+    /// statistics handle, when they changed (a new sample, a new retransmission timeout, a datagram
+    /// sent or received, a retransmission).
+    fn publish_stats(&mut self) {
         let rtt = self.conn.rtt_stats();
-        if rtt == self.published_rtt {
+        self.traffic.retransmits = self.conn.retransmits();
+        if rtt == self.published_rtt && self.traffic == self.published_traffic {
             return;
         }
         if let Ok(mut shared) = self.shared.lock() {
             shared.rtt = rtt;
+            shared.traffic = self.traffic;
             self.published_rtt = rtt;
+            self.published_traffic = self.traffic;
         }
     }
 
@@ -338,6 +357,7 @@ impl<S: DatagramIo> Driver<S> {
                 .await
                 .map_err(|error| DriverError::socket("send datagram", error))?;
             trace!(len = bytes.len(), "Sent datagram");
+            self.traffic.bytes_sent = self.traffic.bytes_sent.saturating_add(as_u64(bytes.len()));
         }
         Ok(())
     }
@@ -497,6 +517,10 @@ impl Future for WriteDataReady {
         shared.write_waker = Some(cx.waker().clone());
         Poll::Pending
     }
+}
+
+fn as_u64(len: usize) -> u64 {
+    u64::try_from(len).unwrap_or(u64::MAX)
 }
 
 /// Sleep until the given deadline, or pend forever if `None`.
@@ -960,6 +984,58 @@ mod tests {
             .flush_pending_write()
             .await
             .expect("a closed connection must not turn the flush into an error");
+    }
+
+    /// The driver counts the bytes of every datagram it puts on and takes off
+    /// the socket, and the connection's retransmits, and publishes them to
+    /// `shared`. The peer never acknowledges, so the data packet is lost as far
+    /// as the sender can tell and goes out again on the retransmit timer; what
+    /// the peer's socket reads is exactly what the counter says was sent.
+    #[tokio::test]
+    async fn traffic_and_retransmits_are_counted_and_published() {
+        let conn = established_client_connection();
+        let (socket, peer) = connected_socket_pair().await;
+        let shared = Arc::new(Mutex::new(SharedIo::new()));
+        let driver = Driver::new(socket, conn, Arc::clone(&shared), Arc::new(Notify::new()));
+        let driver_handle = tokio::spawn(driver.run());
+
+        assert_eq!(shared.lock().expect("lock").traffic, UdpTrafficStats::default());
+
+        // Unusable datagrams still arrived on the socket and count as received.
+        let junk = [vec![0xFFu8; 40], vec![0xFFu8; 25]];
+        for datagram in &junk {
+            peer.send(datagram).await.expect("peer send");
+        }
+
+        let mut stream = crate::stream::RdpeudpStream::new(Arc::clone(&shared));
+        tokio::io::AsyncWriteExt::write_all(&mut stream, &[0x42; 300])
+            .await
+            .expect("write");
+
+        let mut read_by_peer = 0u64;
+        let mut buf = vec![0u8; RECV_BUF_SIZE];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let published = loop {
+            if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(50), peer.recv(&mut buf)).await {
+                read_by_peer += u64::try_from(n).expect("datagram size fits u64");
+            }
+            let published = shared.lock().expect("lock").traffic;
+            if published.retransmits >= 1 && published.bytes_sent == read_by_peer {
+                break published;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{published:?}, peer read {read_by_peer} bytes"
+            );
+        };
+
+        assert!(
+            published.bytes_sent >= 2 * 300,
+            "the packet and its retransmission: {published:?}"
+        );
+        assert_eq!(published.bytes_received, 65, "{published:?}");
+
+        driver_handle.abort();
     }
 
     /// This is the gap the isolated `queue_write`/`flush_pending_write` tests

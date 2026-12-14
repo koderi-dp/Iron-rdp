@@ -1195,6 +1195,65 @@ fn a_lone_lost_packet_is_recovered() {
     );
 }
 
+/// Loses the first of two data packets from `client` to `server` and lets the
+/// retransmit timer recover it, as `a_lone_lost_packet_is_recovered` does.
+fn lose_one_packet_and_recover(client: &mut RdpeudpConnection, server: &mut RdpeudpConnection, t: MonotonicInstant) {
+    client.send(vec![0xA1; 8]).expect("send");
+    client.send(vec![0xA2; 8]).expect("send");
+    let _dropped = client.poll_transmit(later(t, 100)).expect("first data packet");
+    let delivered = client.poll_transmit(later(t, 100)).expect("second data packet");
+    let mut bytes = delivered.contents;
+    server.handle_datagram(&mut bytes, later(t, 150)).expect("handle data");
+    advance(client, server, later(t, 10_000));
+    assert_eq!(
+        drain_received(server),
+        vec![vec![0xA1; 8], vec![0xA2; 8]],
+        "the lost packet was never retransmitted"
+    );
+}
+
+/// The retransmit counter counts the recovery of a lost packet on MS-RDPEUDP2
+/// (version 3), where `v1_stats` reports nothing.
+#[test]
+fn retransmits_are_counted_on_version_3() {
+    let (mut client, mut server, t) = establish_pair();
+    assert_eq!(client.retransmits(), 0);
+
+    lose_one_packet_and_recover(&mut client, &mut server, t);
+
+    assert!(client.retransmits() >= 1, "{}", client.retransmits());
+    assert_eq!(server.retransmits(), 0, "the server lost nothing");
+    assert!(client.v1_stats().is_none());
+}
+
+/// The same on the MS-RDPEUDP version 2 data path, which is what a client
+/// offering version 2 gets; the counter agrees with `v1_stats`.
+#[test]
+fn retransmits_are_counted_on_version_2() {
+    let (mut client, mut server, t) = establish_v1_pair();
+    assert_eq!(client.retransmits(), 0);
+
+    lose_one_packet_and_recover(&mut client, &mut server, t);
+
+    assert!(client.retransmits() >= 1, "{}", client.retransmits());
+    assert_eq!(server.retransmits(), 0, "the server lost nothing");
+    let v1 = client.v1_stats().expect("version 2 has v1 statistics");
+    assert_eq!(v1.version, 2);
+    assert_eq!(v1.retransmits, client.retransmits());
+}
+
+/// Nothing lost, nothing retransmitted.
+#[test]
+fn a_clean_transfer_counts_no_retransmits() {
+    let (mut client, mut server, t) = establish_pair();
+    for _ in 0..16 {
+        client.send(vec![0x11; 64]).expect("send");
+    }
+    pump(&mut client, &mut server, later(t, 200));
+    assert_eq!(drain_received(&mut server).len(), 16);
+    assert_eq!(client.retransmits(), 0);
+}
+
 /// A cumulative ACK claims every packet through its sequence number, so it
 /// cannot describe a window with a hole in it. The piggybacked path sent one
 /// regardless, which tells the sender its lost packet arrived.

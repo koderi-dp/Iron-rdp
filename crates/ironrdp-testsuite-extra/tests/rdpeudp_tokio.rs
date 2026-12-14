@@ -238,6 +238,57 @@ async fn the_round_trip_is_reported_while_the_transport_lives() {
     server.shutdown().await.expect("server shutdown");
 }
 
+/// Each end counts the datagram bytes it sends and receives. Over loopback
+/// nothing is lost, so once both ends have gone quiet what one end sent is what
+/// the other received, in both directions, and each count covers at least the
+/// data written; a closed transport reports nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn traffic_is_counted_both_ways_while_the_transport_lives() {
+    let (mut client, mut server) = establish_loopback_pair_on("127.0.0.1:0").await;
+    let client_stats = client.stats();
+    let server_stats = server.stats();
+
+    let before = client_stats.traffic().expect("a live transport has statistics");
+    assert!(
+        before.bytes_sent > 0 && before.bytes_received > 0,
+        "the handshake: {before:?}"
+    );
+
+    const UP: usize = 20;
+    const DOWN: usize = 50;
+    for _ in 0..UP {
+        client.send(vec![0x11; 1000]).await.expect("client send");
+        server.recv().await.expect("server recv");
+    }
+    for _ in 0..DOWN {
+        server.send(vec![0x22; 1000]).await.expect("server send");
+        client.recv().await.expect("client recv");
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let (c, s) = loop {
+        let c = client_stats.traffic().expect("client statistics");
+        let s = server_stats.traffic().expect("server statistics");
+        if c.bytes_sent == s.bytes_received && s.bytes_sent == c.bytes_received {
+            break (c, s);
+        }
+        assert!(tokio::time::Instant::now() < deadline, "client {c:?}, server {s:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    let up = u64::try_from(UP * 1000).expect("fits");
+    let down = u64::try_from(DOWN * 1000).expect("fits");
+    assert!(c.bytes_sent - before.bytes_sent >= up, "client {c:?}");
+    assert!(c.bytes_received - before.bytes_received >= down, "client {c:?}");
+    assert!(s.bytes_sent >= down && s.bytes_received >= up, "server {s:?}");
+
+    let cloned = client_stats.clone();
+    client.shutdown().await.expect("client shutdown");
+    assert_eq!(client_stats.traffic(), None, "a closed transport reports nothing");
+    assert_eq!(cloned.traffic(), None);
+    server.shutdown().await.expect("server shutdown");
+}
+
 /// Verify bidirectional data transfer through the tunnel.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn full_stack_bidirectional_data() {

@@ -66,7 +66,7 @@ use ironrdp_rdpel::client::LocationClient;
 #[cfg(feature = "udp")]
 pub use ironrdp_rdpeudp::RttStats;
 #[cfg(feature = "udp")]
-pub use ironrdp_rdpeudp_tokio::UdpTransportStats;
+pub use ironrdp_rdpeudp_tokio::{UdpTrafficStats, UdpTransportStats};
 use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{
     ActiveStage, ActiveStageBuilder, ActiveStageOutput, GracefulDisconnectReason, SessionError, SessionErrorExt as _,
