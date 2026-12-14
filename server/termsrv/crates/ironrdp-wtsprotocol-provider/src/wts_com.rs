@@ -90,6 +90,56 @@ const E_OUTOFMEMORY: HRESULT = HRESULT(-2147024882);
 // which Winlogon cannot decrypt, so the serialized credential is packed unprotected.
 const CRED_PACK_UNPROTECTED: u32 = 0;
 
+/// Runs a COM method body so that a panic becomes `E_UNEXPECTED` instead of unwinding into the caller.
+///
+/// Unwinding out of an `extern "system"` function aborts the process, and the process is TermService,
+/// which serves every remote logon on the machine.
+fn guard_com_method<T>(
+    method: &'static str,
+    body: impl FnOnce() -> windows_core::Result<T>,
+) -> windows_core::Result<T> {
+    std::panic::catch_unwind(core::panic::AssertUnwindSafe(body)).unwrap_or_else(|payload| {
+        log_caught_panic(method, payload.as_ref());
+        Err(windows_core::Error::new(
+            E_UNEXPECTED,
+            "the protocol provider failed internally",
+        ))
+    })
+}
+
+fn log_caught_panic(method: &'static str, payload: &(dyn core::any::Any + Send)) {
+    // Only a literal message is logged: a formatted one may carry runtime data.
+    let message = payload
+        .downcast_ref::<&'static str>()
+        .copied()
+        .unwrap_or("<message withheld>");
+    debug_log_line(&format!("PANIC caught in {method}: {message}"));
+    tracing::error!(method, message, "Caught a panic in a COM method");
+}
+
+/// Implements a COM interface with every method body run under [`guard_com_method`].
+///
+/// The macro accepts only methods, so a method cannot be added to a guarded block without the guard.
+macro_rules! com_guarded {
+    (
+        impl $interface:ident for $class:ty {
+            $(
+                $(#[$attribute:meta])*
+                fn $method:ident(&$this:ident $(, $argument:ident: $argument_type:ty)* $(,)?) -> $result:ty $body:block
+            )*
+        }
+    ) => {
+        impl $interface for $class {
+            $(
+                $(#[$attribute])*
+                fn $method(&$this $(, $argument: $argument_type)*) -> $result {
+                    guard_com_method(concat!(stringify!($interface), "::", stringify!($method)), || $body)
+                }
+            )*
+        }
+    };
+}
+
 #[link(name = "credui")]
 unsafe extern "system" {
     fn CredPackAuthenticationBufferW(
@@ -1427,6 +1477,7 @@ pub fn create_protocol_manager_com() -> IWRdsProtocolManager {
 #[implement(IClassFactory)]
 struct ProtocolManagerClassFactory;
 
+com_guarded! {
 impl IClassFactory_Impl for ProtocolManagerClassFactory_Impl {
     fn CreateInstance(
         &self,
@@ -1486,11 +1537,12 @@ impl IClassFactory_Impl for ProtocolManagerClassFactory_Impl {
         Ok(())
     }
 }
+}
 
 #[expect(unreachable_pub)]
 #[unsafe(no_mangle)]
 pub extern "system" fn DllGetClassObject(rclsid: *const GUID, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
-    let result = dll_get_class_object_impl(rclsid, riid, ppv);
+    let result = guard_com_method("DllGetClassObject", || dll_get_class_object_impl(rclsid, riid, ppv));
 
     match result {
         Ok(()) => S_OK,
@@ -1501,10 +1553,14 @@ pub extern "system" fn DllGetClassObject(rclsid: *const GUID, riid: *const GUID,
 #[expect(unreachable_pub)]
 #[unsafe(no_mangle)]
 pub extern "system" fn DllCanUnloadNow() -> HRESULT {
-    if SERVER_LOCK_COUNT.load(Ordering::SeqCst) == 0 && ACTIVE_OBJECT_COUNT.load(Ordering::SeqCst) == 0 {
-        S_OK
-    } else {
-        S_FALSE
+    let can_unload = guard_com_method("DllCanUnloadNow", || {
+        Ok(SERVER_LOCK_COUNT.load(Ordering::SeqCst) == 0 && ACTIVE_OBJECT_COUNT.load(Ordering::SeqCst) == 0)
+    });
+
+    match can_unload {
+        Ok(true) => S_OK,
+        Ok(false) => S_FALSE,
+        Err(error) => error.code(),
     }
 }
 
@@ -1588,6 +1644,7 @@ impl Drop for ComObjectLifetime {
     }
 }
 
+com_guarded! {
 impl IWRdsProtocolManager_Impl for ComProtocolManager_Impl {
     fn Initialize(
         &self,
@@ -1647,6 +1704,7 @@ impl IWRdsProtocolManager_Impl for ComProtocolManager_Impl {
         Ok(())
     }
 }
+}
 
 #[implement(IWRdsProtocolListener)]
 struct ComProtocolListener {
@@ -1692,6 +1750,7 @@ fn retain_connection_callback(
     Ok(true)
 }
 
+com_guarded! {
 impl IWRdsProtocolListener_Impl for ComProtocolListener_Impl {
     fn GetSettings(
         &self,
@@ -2189,6 +2248,7 @@ impl IWRdsProtocolListener_Impl for ComProtocolListener_Impl {
         Ok(())
     }
 }
+}
 
 // Minimal IWRdsProtocolLicenseConnection implementation that allows TermService to proceed past
 // licensing.  Returning E_NOTIMPL from GetLicenseConnection causes TermService to close the
@@ -2236,6 +2296,7 @@ fn fill_license_capabilities(
     Ok(())
 }
 
+com_guarded! {
 impl IWRdsProtocolLicenseConnection_Impl for WrdsLicenseConnection_Impl {
     fn RequestLicensingCapabilities(
         &self,
@@ -2273,10 +2334,12 @@ impl IWRdsProtocolLicenseConnection_Impl for WrdsLicenseConnection_Impl {
         Ok(())
     }
 }
+}
 
 #[implement(IWRdsProtocolLogonErrorRedirector)]
 struct WrdsLogonErrorRedirector;
 
+com_guarded! {
 impl IWRdsProtocolLogonErrorRedirector_Impl for WrdsLogonErrorRedirector_Impl {
     fn OnBeginPainting(&self) -> windows_core::Result<()> {
         debug_log_line("WrdsLogonErrorRedirector::OnBeginPainting");
@@ -2346,6 +2409,7 @@ impl IWRdsProtocolLogonErrorRedirector_Impl for WrdsLogonErrorRedirector_Impl {
         ));
         Ok(WTS_LOGON_ERR_NOT_HANDLED)
     }
+}
 }
 
 #[implement(
@@ -3920,6 +3984,7 @@ impl ComProtocolConnection {
     }
 }
 
+com_guarded! {
 impl IWRdsProtocolConnectionSettings_Impl for ComProtocolConnection_Impl {
     fn SetConnectionSetting(
         &self,
@@ -3942,7 +4007,9 @@ impl IWRdsProtocolConnectionSettings_Impl for ComProtocolConnection_Impl {
         ))
     }
 }
+}
 
+com_guarded! {
 impl IWRdsWddmIddProps_Impl for ComProtocolConnection_Impl {
     fn GetHardwareId(&self, pdisplaydriverhardwareid: &PCWSTR, count: u32) -> windows_core::Result<()> {
         ComProtocolConnection::fill_idd_hardware_id(pdisplaydriverhardwareid, count)
@@ -3993,7 +4060,9 @@ impl IWRdsWddmIddProps_Impl for ComProtocolConnection_Impl {
         Ok(())
     }
 }
+}
 
+com_guarded! {
 impl IWRdsWddmIddProps1_Impl for ComProtocolConnection_Impl {
     fn GetHardwareId(&self, pdisplaydriverhardwareid: &PCWSTR, count: u32) -> windows_core::Result<()> {
         ComProtocolConnection::fill_idd_hardware_id(pdisplaydriverhardwareid, count)
@@ -4069,7 +4138,9 @@ impl IWRdsWddmIddProps1_Impl for ComProtocolConnection_Impl {
         Ok(())
     }
 }
+}
 
+com_guarded! {
 impl IWRdsProtocolConnection2_Impl for ComProtocolConnection_Impl {
     fn GetSerializedUserCredential(
         &self,
@@ -4106,7 +4177,9 @@ impl IWRdsProtocolConnection2_Impl for ComProtocolConnection_Impl {
         Ok(())
     }
 }
+}
 
+com_guarded! {
 impl IWRdsEnhancedFastReconnectArbitrator_Impl for ComProtocolConnection_Impl {
     fn GetSessionForEnhancedFastReconnect(
         &self,
@@ -4206,7 +4279,9 @@ impl IWRdsEnhancedFastReconnectArbitrator_Impl for ComProtocolConnection_Impl {
         Ok(())
     }
 }
+}
 
+com_guarded! {
 impl IWRdsProtocolConnection_Impl for ComProtocolConnection_Impl {
     fn GetLogonErrorRedirector(&self) -> windows_core::Result<IWRdsProtocolLogonErrorRedirector> {
         Ok(WrdsLogonErrorRedirector.into())
@@ -5316,6 +5391,7 @@ impl IWRdsProtocolConnection_Impl for ComProtocolConnection_Impl {
         ));
         Ok(())
     }
+}
 }
 
 fn copy_wide<const N: usize>(target: &mut [u16; N], value: &str) {
@@ -6845,5 +6921,112 @@ mod native_channel_tests {
         let error = unsafe { connection.CreateVirtualChannel(s!("AUDIO_PLAYBACK_DVC"), false, 0) }.unwrap_err();
         assert_eq!(error.code(), E_UNEXPECTED);
         assert_eq!(companion.command(), open_command("AUDIO_PLAYBACK_DVC", false));
+    }
+}
+
+/// The guard that keeps a panic from unwinding out of a COM method into TermService.
+#[cfg(test)]
+mod com_guard_tests {
+    use windows::Win32::Foundation::E_UNEXPECTED;
+    use windows::Win32::System::RemoteDesktop::{
+        IWRdsProtocolLogonErrorRedirector, IWRdsProtocolLogonErrorRedirector_Impl, WTS_LOGON_ERR_NOT_HANDLED,
+        WTS_LOGON_ERROR_REDIRECTOR_RESPONSE,
+    };
+    use windows_core::{PCWSTR, implement, w};
+
+    use super::guard_com_method;
+
+    #[implement(IWRdsProtocolLogonErrorRedirector)]
+    struct PanickingRedirector;
+
+    com_guarded! {
+    impl IWRdsProtocolLogonErrorRedirector_Impl for PanickingRedirector_Impl {
+        fn OnBeginPainting(&self) -> windows_core::Result<()> {
+            panic!("test panic in a method without a result value")
+        }
+
+        fn RedirectStatus(&self, _message: &PCWSTR) -> windows_core::Result<WTS_LOGON_ERROR_REDIRECTOR_RESPONSE> {
+            let empty: Vec<u32> = Vec::new();
+            // Out-of-bounds index: a panic raised by the standard library rather than by `panic!`.
+            let _ = empty[0];
+            Ok(WTS_LOGON_ERR_NOT_HANDLED)
+        }
+
+        fn RedirectMessage(
+            &self,
+            _caption: &PCWSTR,
+            _message: &PCWSTR,
+            _style: u32,
+        ) -> windows_core::Result<WTS_LOGON_ERROR_REDIRECTOR_RESPONSE> {
+            Ok(WTS_LOGON_ERR_NOT_HANDLED)
+        }
+
+        fn RedirectLogonError(
+            &self,
+            _status: i32,
+            _substatus: i32,
+            _caption: &PCWSTR,
+            _message: &PCWSTR,
+            _style: u32,
+        ) -> windows_core::Result<WTS_LOGON_ERROR_REDIRECTOR_RESPONSE> {
+            Ok(WTS_LOGON_ERR_NOT_HANDLED)
+        }
+    }
+    }
+
+    // oracle: Rust reference, "Unwinding": unwinding out of an `extern "system"` function aborts the process,
+    // so without the guard this test process would not survive the calls below.
+    #[test]
+    fn a_panicking_com_method_returns_e_unexpected_and_the_process_lives() {
+        let redirector: IWRdsProtocolLogonErrorRedirector = PanickingRedirector.into();
+
+        // SAFETY: The interface is a live in-process COM object; the calls go through its vtable.
+        let painting = unsafe { redirector.OnBeginPainting() };
+        // SAFETY: As above; the message is a valid NUL-terminated string.
+        let status = unsafe { redirector.RedirectStatus(w!("status")) };
+        // SAFETY: As above.
+        let message = unsafe { redirector.RedirectMessage(w!("caption"), w!("message"), 0) };
+
+        assert_eq!(painting.unwrap_err().code(), E_UNEXPECTED);
+        assert_eq!(status.unwrap_err().code(), E_UNEXPECTED);
+        assert_eq!(
+            message.unwrap(),
+            WTS_LOGON_ERR_NOT_HANDLED,
+            "the object stays usable after a panic"
+        );
+    }
+
+    #[test]
+    fn the_guard_passes_results_through() {
+        assert_eq!(guard_com_method("test", || Ok(7)).unwrap(), 7);
+        let error = guard_com_method::<()>("test", || Err(windows_core::Error::from_hresult(E_UNEXPECTED)));
+        assert_eq!(error.unwrap_err().code(), E_UNEXPECTED);
+    }
+
+    // oracle: mutant a COM interface implemented outside `com_guarded!` lets a panic reach TermService.
+    #[test]
+    fn every_com_interface_the_provider_implements_is_guarded() {
+        let source = include_str!("wts_com.rs");
+        let (provider, _tests) = source
+            .split_once("mod native_channel_tests")
+            .expect("the test modules follow the provider code");
+        let lines: Vec<&str> = provider.lines().collect();
+        let mut guarded = 0;
+        for (index, line) in lines.iter().enumerate() {
+            let is_interface_impl = line.starts_with("impl ") && line.contains("_Impl for ");
+            if !is_interface_impl || line.ends_with("{}") {
+                continue;
+            }
+            assert_eq!(
+                index.checked_sub(1).map(|previous| lines[previous]),
+                Some("com_guarded! {"),
+                "COM interface implemented without the panic guard: {line}"
+            );
+            guarded += 1;
+        }
+        assert_eq!(
+            guarded, 11,
+            "the number of guarded COM interface implementations changed"
+        );
     }
 }
