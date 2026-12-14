@@ -628,7 +628,13 @@ fn normalize_winlogon_credentials(username: &str, domain: &str) -> (String, Stri
     (username.to_owned(), domain.to_owned())
 }
 
+/// Appends a line to the debug log, which exists only when `IRONRDP_WTS_PROVIDER_DEBUG_LOG` names a file.
+///
+/// A line must not name a user: no user name, domain or SID, and never a password.
 fn debug_log_line(message: &str) {
+    #[cfg(test)]
+    test_debug_log::record(message);
+
     let Some(file) = DEBUG_LOG_FILE
         .get_or_init(|| {
             let path = std::env::var(DEBUG_LOG_PATH_ENV)
@@ -656,6 +662,22 @@ fn debug_log_line(message: &str) {
 
     let line = format!("{timestamp_ms} {message}\n");
     let _ = file.lock().write_all(line.as_bytes());
+}
+
+/// The lines given to the debug log in this test process, whether or not a log file is configured.
+#[cfg(test)]
+mod test_debug_log {
+    use parking_lot::Mutex;
+
+    static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    pub(super) fn record(message: &str) {
+        LINES.lock().push(message.to_owned());
+    }
+
+    pub(super) fn lines() -> Vec<String> {
+        LINES.lock().clone()
+    }
 }
 
 fn load_idd_runtime_state() -> HashMap<String, String> {
@@ -1196,7 +1218,7 @@ impl ProviderControlBridge {
                     password,
                 } if cid == connection_id => {
                     debug_log_line(&format!(
-                        "get_connection_credentials ok connection_id={connection_id} poll={poll} username={username} domain={domain}"
+                        "get_connection_credentials ok connection_id={connection_id} poll={poll}"
                     ));
                     return Ok(Some(ConnectionCredentials {
                         username,
@@ -1968,8 +1990,7 @@ fn authenticate_incoming_connection(
                 match control_bridge.get_connection_credentials(connection_id) {
                     Ok(Some(credentials)) => {
                         debug_log_line(&format!(
-                            "OnConnected credential gate satisfied connection_id={connection_id} user={} domain={}",
-                            credentials.username, credentials.domain,
+                            "OnConnected credential gate satisfied connection_id={connection_id}"
                         ));
                         // A send fails only once the listener has stopped; the connection then goes unannounced.
                         if authenticated
@@ -2620,7 +2641,11 @@ impl IWRdsProtocolLogonErrorRedirector_Impl for WrdsLogonErrorRedirector_Impl {
             unsafe { pszmessage.to_string() }.unwrap_or_default()
         };
 
-        debug_log_line(&format!("WrdsLogonErrorRedirector::RedirectStatus message={message}",));
+        // Logon messages can name a user, so only their length is logged.
+        debug_log_line(&format!(
+            "WrdsLogonErrorRedirector::RedirectStatus message_chars={}",
+            message.chars().count()
+        ));
         Ok(WTS_LOGON_ERR_NOT_HANDLED)
     }
 
@@ -2644,7 +2669,9 @@ impl IWRdsProtocolLogonErrorRedirector_Impl for WrdsLogonErrorRedirector_Impl {
         };
 
         debug_log_line(&format!(
-            "WrdsLogonErrorRedirector::RedirectMessage utype={utype} caption={caption} message={message}",
+            "WrdsLogonErrorRedirector::RedirectMessage utype={utype} caption_chars={} message_chars={}",
+            caption.chars().count(),
+            message.chars().count()
         ));
         Ok(WTS_LOGON_ERR_NOT_HANDLED)
     }
@@ -2671,7 +2698,9 @@ impl IWRdsProtocolLogonErrorRedirector_Impl for WrdsLogonErrorRedirector_Impl {
         };
 
         debug_log_line(&format!(
-            "WrdsLogonErrorRedirector::RedirectLogonError ntsstatus={ntsstatus} ntssubstatus={ntssubstatus} utype={utype} caption={caption} message={message}",
+            "WrdsLogonErrorRedirector::RedirectLogonError ntsstatus={ntsstatus} ntssubstatus={ntssubstatus} utype={utype} caption_chars={} message_chars={}",
+            caption.chars().count(),
+            message.chars().count()
         ));
         Ok(WTS_LOGON_ERR_NOT_HANDLED)
     }
@@ -3109,7 +3138,7 @@ impl ComProtocolConnection {
         if packed_size == 0 {
             let error = unsafe { GetLastError() };
             debug_log_line(&format!(
-                "GetSerializedUserCredential probe failed connection_id={connection_id} user={packed_username} last_error={}",
+                "GetSerializedUserCredential probe failed connection_id={connection_id} last_error={}",
                 error.0
             ));
             return Err(windows_core::Error::from_hresult(HRESULT::from_win32(error.0)));
@@ -3146,7 +3175,7 @@ impl ComProtocolConnection {
         if !packed_ok.as_bool() {
             let error = unsafe { GetLastError() };
             debug_log_line(&format!(
-                "GetSerializedUserCredential pack failed connection_id={connection_id} user={packed_username} last_error={}",
+                "GetSerializedUserCredential pack failed connection_id={connection_id} last_error={}",
                 error.0
             ));
             // SAFETY: `packed_ptr` references `packed_len` bytes from `CoTaskMemAlloc` that nothing else
@@ -3183,7 +3212,7 @@ impl ComProtocolConnection {
         }
 
         debug_log_line(&format!(
-            "GetSerializedUserCredential packed connection_id={connection_id} user={packed_username} packed_bytes={packed_size}",
+            "GetSerializedUserCredential packed connection_id={connection_id} packed_bytes={packed_size}",
         ));
 
         Ok((wrapper_ptr, packed_size))
@@ -4608,7 +4637,7 @@ impl IWRdsProtocolConnection_Impl for ComProtocolConnection_Impl {
                 copy_wide(&mut client_data.Password, password);
 
                 debug_log_line(&format!(
-                    "IWRdsProtocolConnection::GetClientData filled_autologon_creds connection_id={connection_id} user={winlogon_username} domain={winlogon_domain}"
+                    "IWRdsProtocolConnection::GetClientData filled_autologon_creds connection_id={connection_id}"
                 ));
             }
             None => {
@@ -4728,7 +4757,7 @@ impl IWRdsProtocolConnection_Impl for ComProtocolConnection_Impl {
         copy_wide(&mut creds.Password, password);
 
         debug_log_line(&format!(
-            "IWRdsProtocolConnection::GetUserCredentials ok connection_id={connection_id} user={winlogon_username} domain={winlogon_domain}",
+            "IWRdsProtocolConnection::GetUserCredentials ok connection_id={connection_id}",
         ));
 
         Ok(())
@@ -5000,24 +5029,12 @@ impl IWRdsProtocolConnection_Impl for ComProtocolConnection_Impl {
         _pusername: &PCWSTR,
     ) -> windows_core::Result<()> {
         let connection_id = self.inner.connection_id();
-        let domain_name = if _pdomainname.is_null() {
-            "<null>".to_owned()
-        } else {
-            // SAFETY: TermService provides a valid NUL-terminated PCWSTR for the duration of this call.
-            unsafe { _pdomainname.to_string() }.unwrap_or_else(|_| "<invalid>".to_owned())
-        };
-
-        let user_name = if _pusername.is_null() {
-            "<null>".to_owned()
-        } else {
-            // SAFETY: TermService provides a valid NUL-terminated PCWSTR for the duration of this call.
-            unsafe { _pusername.to_string() }.unwrap_or_else(|_| "<invalid>".to_owned())
-        };
 
         // Per docs, UserToken is an input token handle created by TermService/Winlogon.
         // We can allow/deny the logon here, but we must NOT treat it as an out-parameter.
+        // The debug log names no user, so the domain and user name are not read.
         debug_log_line(&format!(
-            "IWRdsProtocolConnection::IsUserAllowedToLogon called connection_id={connection_id} session_id={sessionid} usertoken=0x{:X} user={domain_name}\\{user_name}",
+            "IWRdsProtocolConnection::IsUserAllowedToLogon called connection_id={connection_id} session_id={sessionid} usertoken=0x{:X}",
             usertoken.0
         ));
 
@@ -5528,7 +5545,8 @@ impl IWRdsProtocolConnection_Impl for ComProtocolConnection_Impl {
             first.u.strVal.pstrVal = PWSTR(mem.cast());
 
             debug_log_line(&format!(
-                "IWRdsProtocolConnection::QueryProperty PROPERTY_TYPE_GET_FAST_RECONNECT_USER_SID -> {sid}",
+                "IWRdsProtocolConnection::QueryProperty PROPERTY_TYPE_GET_FAST_RECONNECT_USER_SID -> resolved={}",
+                !sid.is_empty()
             ));
             return Ok(());
         }
@@ -6114,12 +6132,29 @@ mod native_channel_tests {
     impl ConcurrentCompanion {
         /// Offers `offers` one per poll; only `authenticated` ever has credentials.
         fn start(offers: &[u32], authenticated: u32) -> Self {
+            Self::start_for_user(offers, authenticated, "test-user", "", "test-password")
+        }
+
+        fn start_for_user(
+            offers: &[u32],
+            authenticated: u32,
+            username: &'static str,
+            domain: &'static str,
+            password: &'static str,
+        ) -> Self {
             let offers = offers.iter().copied().map(Offer::Incoming).collect();
-            Self::start_with(offers, authenticated, false)
+            Self::start_with(offers, authenticated, false, username, domain, password)
         }
 
         /// With `credentials_after_offers`, `authenticated` has credentials only once every offer was made.
-        fn start_with(offers: Vec<Offer>, authenticated: u32, credentials_after_offers: bool) -> Self {
+        fn start_with(
+            offers: Vec<Offer>,
+            authenticated: u32,
+            credentials_after_offers: bool,
+            username: &'static str,
+            domain: &'static str,
+            password: &'static str,
+        ) -> Self {
             let name = unique_name("IronRdpConcurrentControl");
             let offers = Arc::new(Mutex::new(offers));
             let first_offer = Arc::new(Mutex::new(None));
@@ -6174,9 +6209,9 @@ mod native_channel_tests {
                             {
                                 ServiceEvent::ConnectionCredentials {
                                     connection_id,
-                                    username: "test-user".to_owned(),
-                                    domain: String::new(),
-                                    password: "test-password".to_owned(),
+                                    username: username.to_owned(),
+                                    domain: domain.to_owned(),
+                                    password: password.to_owned(),
                                 }
                             }
                             ProviderCommand::GetConnectionCredentials { connection_id } => {
@@ -6311,7 +6346,14 @@ mod native_channel_tests {
     #[test]
     fn a_connection_that_breaks_while_it_authenticates_is_not_announced() {
         let _com = ComInitGuard::new();
-        let companion = ConcurrentCompanion::start_with(vec![Offer::Incoming(1), Offer::Broken(1)], 1, true);
+        let companion = ConcurrentCompanion::start_with(
+            vec![Offer::Incoming(1), Offer::Broken(1)],
+            1,
+            true,
+            "test-user",
+            "",
+            "test-password",
+        );
         let mut listener = ComProtocolListener::new(
             crate::ProtocolListener::new(Arc::new(crate::SessionRegistry::default())),
             "IronRdpBrokenWhileAuthenticatingTest".to_owned(),
@@ -6347,6 +6389,98 @@ mod native_channel_tests {
             "the provider closes the broken connection"
         );
         assert!(announced.is_err(), "a broken connection is not announced");
+    }
+
+    // oracle: mutant a debug log line names the user, the domain or a SID; the log file is readable by
+    // administrators and collected for diagnostics.
+    #[test]
+    fn the_debug_log_written_for_a_logon_names_no_user() {
+        const USER: &str = "fake-log-probe-user";
+        const DOMAIN: &str = "FAKELOGPROBEDOMAIN";
+        const PASSWORD: &str = "fake-log-probe-password";
+
+        let _com = ComInitGuard::new();
+        let companion = ConcurrentCompanion::start_for_user(&[1], 1, USER, DOMAIN, PASSWORD);
+        let mut listener = ComProtocolListener::new(
+            crate::ProtocolListener::new(Arc::new(crate::SessionRegistry::default())),
+            "IronRdpLogProbeTest".to_owned(),
+        );
+        listener.control_bridge = companion.bridge.clone();
+        let listener: IWRdsProtocolListener = listener.into();
+        let (connected_tx, connected) = mpsc::channel();
+        let (ready, _ready) = mpsc::channel();
+        let (broken, _broken) = mpsc::channel();
+        let (dropped, _dropped) = mpsc::channel();
+        let callback: IWRdsProtocolListenerCallback = NativeListenerCallback {
+            connected: connected_tx,
+            ready,
+            broken,
+            dropped,
+            close_on_connected: false,
+        }
+        .into();
+
+        // SAFETY: The listener and callback are live COM interfaces in an initialized apartment.
+        unsafe { listener.StartListen(&callback) }.expect("start the listener");
+        let connection = connected
+            .recv_timeout(COMMAND_TIMEOUT)
+            .expect("the listener announces the connection")
+            .resolve()
+            .expect("resolve the connection");
+
+        let mut credentials = super::WTS_USER_CREDENTIAL::default();
+        // SAFETY: The connection is live and the output is a writable structure.
+        unsafe { connection.GetUserCredentials(&mut credentials) }.expect("the credentials are available");
+        let mut client_data = super::WTS_CLIENT_DATA::default();
+        // SAFETY: As above. The companion has no Client Info for this connection, so the call fails after
+        // it has filled in the credentials.
+        let _ = unsafe { connection.GetClientData(&mut client_data) };
+        let user = HSTRING::from(USER);
+        let domain = HSTRING::from(DOMAIN);
+        // SAFETY: As above; the names are valid NUL-terminated strings.
+        unsafe { connection.IsUserAllowedToLogon(SESSION_ID, Default::default(), &domain, &user) }
+            .expect("the logon is allowed");
+        let serialized = windows_core::Interface::cast::<super::IWRdsProtocolConnection2>(&connection)
+            .expect("the connection implements IWRdsProtocolConnection2");
+        let mut packed = core::ptr::null_mut();
+        // SAFETY: The vtable belongs to the live object, and `packed` is a writable output.
+        let result = unsafe {
+            (windows_core::Interface::vtable(&serialized).get_serialized_user_credential)(
+                windows_core::Interface::as_raw(&serialized),
+                &mut packed,
+            )
+        };
+        assert!(result.is_ok(), "the credentials are serialized");
+        // SAFETY: The provider allocated both blocks with CoTaskMemAlloc and handed them to this caller.
+        unsafe {
+            super::CoTaskMemFree(Some((*packed).serialization.cast()));
+            super::CoTaskMemFree(Some(packed.cast()));
+        }
+        // SAFETY: The connection is live.
+        let redirector = unsafe { connection.GetLogonErrorRedirector() }.expect("a logon error redirector");
+        let caption = HSTRING::from(format!("Signed in: {DOMAIN}\\{USER}"));
+        // SAFETY: The redirector is live and the strings are valid NUL-terminated strings.
+        let _ = unsafe { redirector.RedirectMessage(&caption, &caption, 0) };
+        // SAFETY: As above.
+        let _ = unsafe { redirector.RedirectLogonError(0, 0, &caption, &caption, 0) };
+        // SAFETY: As above.
+        let _ = unsafe { redirector.RedirectStatus(&caption) };
+
+        // SAFETY: The connection was received from the listener and is still owned by this test.
+        unsafe { connection.Close() }.expect("close the connection");
+        // SAFETY: The listener is live in an initialized apartment.
+        unsafe { listener.StopListen() }.expect("stop the listener");
+        companion.stop();
+
+        let lines = super::test_debug_log::lines();
+        assert!(
+            lines.iter().any(|line| line.contains("GetUserCredentials ok")),
+            "the logon wrote debug lines"
+        );
+        for name in [USER, DOMAIN, PASSWORD] {
+            let naming = lines.iter().filter(|line| line.contains(name)).count();
+            assert_eq!(naming, 0, "debug log lines name the user, the domain or the password");
+        }
     }
 
     // oracle: mutant the connection asks the companion again, which hands the credentials out only once,
