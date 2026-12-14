@@ -1928,6 +1928,84 @@ impl ComProtocolListener {
     }
 }
 
+/// The outcome of waiting for a connection's credentials: `None` once the connection has been closed.
+type Authentication = (IncomingConnection, Option<ConnectionCredentials>);
+
+/// Starts the companion's RDP session for `incoming` and waits, on a thread of its own, for the
+/// credentials its client authenticates with; sends the outcome to `authenticated`, after closing the
+/// connection if there are none.
+fn authenticate_incoming_connection(
+    incoming: IncomingConnection,
+    control_bridge: &ProviderControlBridge,
+    authenticated: &mpsc::Sender<Authentication>,
+) {
+    let connection_id = incoming.connection_id;
+    let control_bridge = control_bridge.clone();
+    let authenticated = authenticated.clone();
+    let spawned = thread::Builder::new()
+        .name(format!("ironrdp-credentials-{connection_id}"))
+        .spawn({
+            let control_bridge = control_bridge.clone();
+            let authenticated = authenticated.clone();
+            let incoming = incoming.clone();
+            move || {
+                // Start the RDP server immediately so the client's X224 handshake is processed.
+                // RDS may call AcceptConnection later; the companion returns ConnectionReady
+                // if the session is already running.
+                if let Err(error) = control_bridge.accept_connection(connection_id) {
+                    debug_log_line(&format!(
+                        "Early accept_connection failed connection_id={connection_id} error={error}; continuing"
+                    ));
+                    warn!(
+                        %error,
+                        connection_id,
+                        "Early accept_connection failed; RDS may call AcceptConnection later"
+                    );
+                }
+
+                // The connection keeps what this fetch returned: the companion may hand the
+                // credentials out only once, and TermService asks for them several times.
+                match control_bridge.get_connection_credentials(connection_id) {
+                    Ok(Some(credentials)) => {
+                        debug_log_line(&format!(
+                            "OnConnected credential gate satisfied connection_id={connection_id} user={} domain={}",
+                            credentials.username, credentials.domain,
+                        ));
+                        // A send fails only once the listener has stopped; the connection then goes unannounced.
+                        if authenticated
+                            .send((incoming, Some(credentials.for_winlogon())))
+                            .is_err()
+                        {
+                            let _ = control_bridge.close_connection(connection_id);
+                        }
+                    }
+                    Ok(None) => {
+                        debug_log_line(&format!(
+                            "OnConnected credential gate timed out connection_id={connection_id}"
+                        ));
+                        let _ = control_bridge.close_connection(connection_id);
+                        let _ = authenticated.send((incoming, None));
+                    }
+                    Err(error) => {
+                        debug_log_line(&format!(
+                            "OnConnected credential gate failed connection_id={connection_id} error={error}"
+                        ));
+                        let _ = control_bridge.close_connection(connection_id);
+                        let _ = authenticated.send((incoming, None));
+                    }
+                }
+            }
+        });
+
+    if let Err(error) = spawned {
+        debug_log_line(&format!(
+            "OnConnected credential gate could not start connection_id={connection_id} error={error}"
+        ));
+        let _ = control_bridge.close_connection(connection_id);
+        let _ = authenticated.send((incoming, None));
+    }
+}
+
 fn retain_connection_callback(
     connection: &ProtocolConnection,
     callback_slot: &Mutex<Option<AgileReference<IWRdsProtocolConnectionCallback>>>,
@@ -2064,6 +2142,12 @@ impl IWRdsProtocolListener_Impl for ComProtocolListener_Impl {
                 HashMap::new();
 
             if control_bridge_enabled {
+                // Waiting for a client to authenticate takes up to 15 s, so it runs on a thread of its
+                // own; this worker announces each connection once its credentials are here.
+                let (authenticated_tx, authenticated_rx) = mpsc::channel::<Authentication>();
+                // Connections waiting for their credentials, and whether the companion reported them broken meanwhile.
+                let mut authenticating: HashMap<u32, bool> = HashMap::new();
+
                 loop {
                     if stop_rx.try_recv().is_ok() {
                         break;
@@ -2078,23 +2162,22 @@ impl IWRdsProtocolListener_Impl for ComProtocolListener_Impl {
                         Err(error) => {
                             warn!(%error, listener_name = %listener_name, "Failed to poll incoming connection from companion service");
                             thread::sleep(Duration::from_millis(200));
-                            continue;
+                            None
                         }
                     };
 
-                    let Some(event) = event else {
-                        // wait_for_incoming returned Ok(None): no new connection arrived in the
-                        // polling window.  Sleep briefly before re-polling so that orphaned worker
-                        // threads (left running in svchost after TermService stops) do not
-                        // monopolise the companion's control pipe and starve the StartListen IPC
-                        // call that a freshly loaded DLL instance must send.
-                        thread::sleep(Duration::from_millis(100));
-                        continue;
-                    };
-
                     let incoming = match event {
-                        WaitForIncomingEvent::Incoming(incoming) => Some(incoming),
-                        WaitForIncomingEvent::ConnectionBroken { connection_id, reason } => {
+                        None => {
+                            // wait_for_incoming returned Ok(None): no new connection arrived in the
+                            // polling window.  Sleep briefly before re-polling so that orphaned worker
+                            // threads (left running in svchost after TermService stops) do not
+                            // monopolise the companion's control pipe and starve the StartListen IPC
+                            // call that a freshly loaded DLL instance must send.
+                            thread::sleep(Duration::from_millis(100));
+                            None
+                        }
+                        Some(WaitForIncomingEvent::Incoming(incoming)) => Some(incoming),
+                        Some(WaitForIncomingEvent::ConnectionBroken { connection_id, reason }) => {
                             debug_log_line(&format!(
                                 "Received connection_broken from companion connection_id={connection_id} reason={reason}",
                             ));
@@ -2108,6 +2191,12 @@ impl IWRdsProtocolListener_Impl for ComProtocolListener_Impl {
                                 debug_log_line(&format!(
                                     "IWRdsProtocolConnectionCallback::BrokenConnection result={broken_result:?} connection_id={connection_id}",
                                 ));
+                            } else if let Some(broken) = authenticating.get_mut(&connection_id) {
+                                // Announcing it once its credentials arrive would hand TermService a dead connection.
+                                *broken = true;
+                                debug_log_line(&format!(
+                                    "Connection broke before it was announced connection_id={connection_id}",
+                                ));
                             } else {
                                 debug_log_line(&format!(
                                     "No TermService callback registered for broken connection_id={connection_id}",
@@ -2118,55 +2207,25 @@ impl IWRdsProtocolListener_Impl for ComProtocolListener_Impl {
                         }
                     };
 
-                    let Some(incoming) = incoming else {
+                    if let Some(incoming) = incoming {
+                        authenticating.insert(incoming.connection_id, false);
+                        authenticate_incoming_connection(incoming, &control_bridge, &authenticated_tx);
+                    }
+
+                    let Ok((incoming, credentials)) = authenticated_rx.try_recv() else {
                         continue;
                     };
+                    let broken = authenticating.remove(&incoming.connection_id).unwrap_or(false);
+                    let Some(credentials) = credentials else {
+                        continue;
+                    };
+                    if broken {
+                        let _ = control_bridge.close_connection(incoming.connection_id);
+                        continue;
+                    }
 
                     let connection_entry = listener.create_connection_with_id(incoming.connection_id);
                     let connection_callback_slot = Arc::new(Mutex::new(None));
-
-                    // Start the RDP server immediately so the client's X224 handshake is processed.
-                    // RDS may call AcceptConnection later; the companion returns ConnectionReady
-                    // if the session is already running.
-                    if let Err(error) = control_bridge.accept_connection(incoming.connection_id) {
-                        debug_log_line(&format!(
-                            "Early accept_connection failed connection_id={} error={}; continuing",
-                            incoming.connection_id, error
-                        ));
-                        warn!(
-                            %error,
-                            connection_id = incoming.connection_id,
-                            "Early accept_connection failed; RDS may call AcceptConnection later"
-                        );
-                    }
-
-                    // The connection keeps what this fetch returned: the companion may hand the
-                    // credentials out only once, and TermService asks for them several times.
-                    let credentials = match control_bridge.get_connection_credentials(incoming.connection_id) {
-                        Ok(Some(credentials)) => {
-                            debug_log_line(&format!(
-                                "OnConnected credential gate satisfied connection_id={} user={} domain={}",
-                                incoming.connection_id, credentials.username, credentials.domain,
-                            ));
-                            credentials.for_winlogon()
-                        }
-                        Ok(None) => {
-                            debug_log_line(&format!(
-                                "OnConnected credential gate timed out connection_id={}",
-                                incoming.connection_id
-                            ));
-                            let _ = control_bridge.close_connection(incoming.connection_id);
-                            continue;
-                        }
-                        Err(error) => {
-                            debug_log_line(&format!(
-                                "OnConnected credential gate failed connection_id={} error={error}",
-                                incoming.connection_id,
-                            ));
-                            let _ = control_bridge.close_connection(incoming.connection_id);
-                            continue;
-                        }
-                    };
 
                     let connection: IWRdsProtocolConnection = ComProtocolConnection::new(
                         Arc::clone(&connection_entry),
@@ -5667,7 +5726,7 @@ mod native_channel_tests {
     use windows::Win32::System::Com::{IAgileObject, IAgileObject_Impl};
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeHandleStateW, NAMED_PIPE_MODE, PIPE_READMODE_MESSAGE,
-        PIPE_TYPE_BYTE, PIPE_TYPE_MESSAGE, PIPE_WAIT,
+        PIPE_TYPE_BYTE, PIPE_TYPE_MESSAGE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
     use windows::Win32::System::RemoteDesktop::{
         IWRdsProtocolConnection, IWRdsProtocolConnectionCallback, IWRdsProtocolConnectionCallback_Impl,
@@ -6035,6 +6094,259 @@ mod native_channel_tests {
 
         probe.stop();
         assert_eq!(released, Ok(()), "Close must release the callback before StopListen");
+    }
+
+    /// A control pipe server that, like the companion, serves several provider commands at once.
+    struct ConcurrentCompanion {
+        bridge: ProviderControlBridge,
+        first_offer: Arc<Mutex<Option<std::time::Instant>>>,
+        closed: Arc<Mutex<Vec<u32>>>,
+        stopping: Arc<core::sync::atomic::AtomicBool>,
+    }
+
+    /// What the companion answers to one poll for incoming connections.
+    #[derive(Clone, Copy)]
+    enum Offer {
+        Incoming(u32),
+        Broken(u32),
+    }
+
+    impl ConcurrentCompanion {
+        /// Offers `offers` one per poll; only `authenticated` ever has credentials.
+        fn start(offers: &[u32], authenticated: u32) -> Self {
+            let offers = offers.iter().copied().map(Offer::Incoming).collect();
+            Self::start_with(offers, authenticated, false)
+        }
+
+        /// With `credentials_after_offers`, `authenticated` has credentials only once every offer was made.
+        fn start_with(offers: Vec<Offer>, authenticated: u32, credentials_after_offers: bool) -> Self {
+            let name = unique_name("IronRdpConcurrentControl");
+            let offers = Arc::new(Mutex::new(offers));
+            let first_offer = Arc::new(Mutex::new(None));
+            let closed = Arc::new(Mutex::new(Vec::new()));
+            let server_closed = Arc::clone(&closed);
+            let stopping = Arc::new(core::sync::atomic::AtomicBool::new(false));
+            let server_name = name.clone();
+            let server_first_offer = Arc::clone(&first_offer);
+            let server_stopping = Arc::clone(&stopping);
+            thread::spawn(move || {
+                loop {
+                    let mut pipe = server_pipe_instance(&server_name);
+                    // SAFETY: The handle belongs to the live pipe server instance owned by `pipe`.
+                    let _ = unsafe { ConnectNamedPipe(HANDLE(pipe.as_raw_handle()), None) };
+                    if server_stopping.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let offers = Arc::clone(&offers);
+                    let first_offer = Arc::clone(&server_first_offer);
+                    let closed = Arc::clone(&server_closed);
+                    thread::spawn(move || {
+                        let Ok(command) = read_json_message::<ProviderCommand>(&mut pipe, DEFAULT_MAX_FRAME_SIZE)
+                        else {
+                            return;
+                        };
+                        let reply = match command {
+                            ProviderCommand::WaitForIncoming { listener_name, .. } => {
+                                let mut offers = offers.lock();
+                                if offers.is_empty() {
+                                    ServiceEvent::NoIncoming
+                                } else {
+                                    first_offer.lock().get_or_insert_with(std::time::Instant::now);
+                                    match offers.remove(0) {
+                                        Offer::Incoming(connection_id) => ServiceEvent::IncomingConnection {
+                                            listener_name,
+                                            connection_id,
+                                            peer_addr: None,
+                                        },
+                                        Offer::Broken(connection_id) => ServiceEvent::ConnectionBroken {
+                                            connection_id,
+                                            reason: "test client disconnected".to_owned(),
+                                        },
+                                    }
+                                }
+                            }
+                            ProviderCommand::AcceptConnection { connection_id } => {
+                                ServiceEvent::ConnectionReady { connection_id }
+                            }
+                            ProviderCommand::GetConnectionCredentials { connection_id }
+                                if connection_id == authenticated
+                                    && !(credentials_after_offers && !offers.lock().is_empty()) =>
+                            {
+                                ServiceEvent::ConnectionCredentials {
+                                    connection_id,
+                                    username: "test-user".to_owned(),
+                                    domain: String::new(),
+                                    password: "test-password".to_owned(),
+                                }
+                            }
+                            ProviderCommand::GetConnectionCredentials { connection_id } => {
+                                ServiceEvent::NoCredentials { connection_id }
+                            }
+                            ProviderCommand::CloseConnection { connection_id } => {
+                                closed.lock().push(connection_id);
+                                ServiceEvent::Ack
+                            }
+                            ProviderCommand::StartListen { .. } | ProviderCommand::StopListen { .. } => {
+                                ServiceEvent::Ack
+                            }
+                            other => ServiceEvent::Error {
+                                message: format!("unexpected command {}", other.kind()),
+                            },
+                        };
+                        let _ = write_json_message(&mut pipe, &reply);
+                        let _ = pipe.sync_all();
+                    });
+                }
+            });
+
+            Self {
+                bridge: ProviderControlBridge {
+                    pipe_name: Some(name),
+                    optional_connection: false,
+                    accept_own_account: true,
+                },
+                first_offer,
+                closed,
+                stopping,
+            }
+        }
+
+        fn closed(&self) -> Vec<u32> {
+            self.closed.lock().clone()
+        }
+
+        fn first_offer(&self) -> Option<std::time::Instant> {
+            *self.first_offer.lock()
+        }
+
+        fn stop(&self) {
+            self.stopping.store(true, Ordering::SeqCst);
+            // Wakes the server from waiting for its next client.
+            let pipe_name = self.bridge.pipe_name.as_deref().expect("the companion has a pipe");
+            let _ = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(super::pipe_path(pipe_name));
+        }
+    }
+
+    fn server_pipe_instance(name: &str) -> File {
+        // SAFETY: The name is a valid NUL-terminated string for the duration of the call.
+        let handle = unsafe {
+            CreateNamedPipeW(
+                &HSTRING::from(format!(r"\\.\pipe\{name}")),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_WAIT,
+                PIPE_UNLIMITED_INSTANCES,
+                64 * 1024,
+                64 * 1024,
+                0,
+                None,
+            )
+        };
+        assert!(
+            !handle.is_invalid(),
+            "create the pipe: {}",
+            windows_core::Error::from_thread()
+        );
+
+        // SAFETY: The handle was just created and nothing else owns it.
+        unsafe { File::from_raw_handle(handle.0) }
+    }
+
+    // oracle: mutant the listener's single worker waits up to 15 s for one client's credentials before it
+    // polls for the next connection, so one client that never authenticates holds up every other.
+    #[test]
+    fn a_client_that_never_authenticates_does_not_hold_up_the_next() {
+        let _com = ComInitGuard::new();
+        let companion = ConcurrentCompanion::start(&[1, 2], 2);
+        let mut listener = ComProtocolListener::new(
+            crate::ProtocolListener::new(Arc::new(crate::SessionRegistry::default())),
+            "IronRdpSlowClientTest".to_owned(),
+        );
+        listener.control_bridge = companion.bridge.clone();
+        let listener: IWRdsProtocolListener = listener.into();
+        let (connected_tx, connected) = mpsc::channel();
+        let (ready, _ready) = mpsc::channel();
+        let (broken, _broken) = mpsc::channel();
+        let (dropped, _dropped) = mpsc::channel();
+        let callback: IWRdsProtocolListenerCallback = NativeListenerCallback {
+            connected: connected_tx,
+            ready,
+            broken,
+            dropped,
+            close_on_connected: false,
+        }
+        .into();
+
+        // SAFETY: The listener and callback are live COM interfaces in an initialized apartment.
+        unsafe { listener.StartListen(&callback) }.expect("start the listener");
+        let announced = connected.recv_timeout(Duration::from_secs(20));
+        let announced_at = std::time::Instant::now();
+        let first_offer = companion.first_offer();
+        let second_announced = connected.recv_timeout(Duration::from_secs(1));
+        if let Ok(connection) = &announced {
+            let connection = connection.resolve().expect("resolve the connection");
+            // SAFETY: The connection was received from the listener and is still owned by this test.
+            unsafe { connection.Close() }.expect("close the connection");
+        }
+        // SAFETY: The listener is live in an initialized apartment.
+        unsafe { listener.StopListen() }.expect("stop the listener");
+        companion.stop();
+
+        assert!(announced.is_ok(), "the authenticated connection is announced");
+        let delay = announced_at - first_offer.expect("the companion offered the first connection");
+        assert!(
+            delay < Duration::from_secs(1),
+            "the second connection was announced {delay:?} after the first was offered"
+        );
+        assert!(
+            second_announced.is_err(),
+            "the connection without credentials is not announced"
+        );
+    }
+
+    // oracle: mutant a connection the companion reported broken while it waited for credentials is announced
+    // once they arrive, handing TermService a connection whose client is gone.
+    #[test]
+    fn a_connection_that_breaks_while_it_authenticates_is_not_announced() {
+        let _com = ComInitGuard::new();
+        let companion = ConcurrentCompanion::start_with(vec![Offer::Incoming(1), Offer::Broken(1)], 1, true);
+        let mut listener = ComProtocolListener::new(
+            crate::ProtocolListener::new(Arc::new(crate::SessionRegistry::default())),
+            "IronRdpBrokenWhileAuthenticatingTest".to_owned(),
+        );
+        listener.control_bridge = companion.bridge.clone();
+        let listener: IWRdsProtocolListener = listener.into();
+        let (connected_tx, connected) = mpsc::channel();
+        let (ready, _ready) = mpsc::channel();
+        let (broken, _broken) = mpsc::channel();
+        let (dropped, _dropped) = mpsc::channel();
+        let callback: IWRdsProtocolListenerCallback = NativeListenerCallback {
+            connected: connected_tx,
+            ready,
+            broken,
+            dropped,
+            close_on_connected: false,
+        }
+        .into();
+
+        // SAFETY: The listener and callback are live COM interfaces in an initialized apartment.
+        unsafe { listener.StartListen(&callback) }.expect("start the listener");
+        let deadline = std::time::Instant::now() + COMMAND_TIMEOUT;
+        while !companion.closed().contains(&1) && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        let announced = connected.recv_timeout(Duration::from_millis(500));
+        // SAFETY: The listener is live in an initialized apartment.
+        unsafe { listener.StopListen() }.expect("stop the listener");
+        companion.stop();
+
+        assert!(
+            companion.closed().contains(&1),
+            "the provider closes the broken connection"
+        );
+        assert!(announced.is_err(), "a broken connection is not announced");
     }
 
     // oracle: mutant the connection asks the companion again, which hands the credentials out only once,
