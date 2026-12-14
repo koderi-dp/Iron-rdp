@@ -1,6 +1,7 @@
 use ironrdp_wtsprotocol_ipc::{
-    DEFAULT_MAX_FRAME_SIZE, ProviderCommand, ServiceEvent, read_async_frame, read_json_message, write_async_frame,
-    write_frame, write_json_message,
+    CONTROL_PROTOCOL_VERSION, DEFAULT_MAX_FRAME_SIZE, ProviderCommand, ServiceEvent, decode_control_message,
+    encode_control_message, is_protocol_version_mismatch, read_async_frame, read_control_message, read_json_message,
+    write_async_frame, write_control_message, write_frame, write_json_message,
 };
 use serde as _;
 use serde_json as _;
@@ -142,4 +143,50 @@ fn debug_output_of_a_credentials_event_contains_no_credential() {
     for secret in ["fake-user-name", "FAKE-DOMAIN", "fake-password"] {
         assert!(!printed.contains(secret), "Debug output names a credential field");
     }
+}
+
+// oracle: mutant a control message goes out without the protocol version, so a peer cannot tell its build apart.
+#[test]
+fn a_control_message_round_trips_with_the_protocol_version() {
+    let command = ProviderCommand::GetConnectionCredentials { connection_id: 9 };
+    let mut frame = Vec::new();
+    write_control_message(&mut frame, &command).unwrap();
+
+    let payload: serde_json::Value = serde_json::from_slice(&frame[4..]).unwrap();
+    assert_eq!(payload["protocol_version"], CONTROL_PROTOCOL_VERSION);
+    assert_eq!(payload["type"], "get_connection_credentials");
+    let decoded: ProviderCommand = read_control_message(&mut frame.as_slice(), DEFAULT_MAX_FRAME_SIZE).unwrap();
+    assert_eq!(decoded, command);
+}
+
+// oracle: mutant a service accepts a command from a provider that predates the protocol version.
+#[test]
+fn a_control_message_without_the_protocol_version_is_refused() {
+    let mut frame = Vec::new();
+    write_json_message(
+        &mut frame,
+        &ProviderCommand::GetConnectionCredentials { connection_id: 9 },
+    )
+    .unwrap();
+
+    let error = read_control_message::<ProviderCommand>(&mut frame.as_slice(), DEFAULT_MAX_FRAME_SIZE).unwrap_err();
+
+    assert!(is_protocol_version_mismatch(&error));
+    assert!(error.to_string().contains("no control protocol version"), "{error}");
+}
+
+// oracle: mutant a message from a newer build fails on a command this build does not know instead of on its version.
+#[test]
+fn a_control_message_of_another_version_is_refused_for_its_version() {
+    let newer = CONTROL_PROTOCOL_VERSION + 1;
+    let payload = format!(r#"{{"protocol_version":{newer},"type":"a_command_from_the_future"}}"#);
+
+    let error = decode_control_message::<ProviderCommand>(payload.as_bytes()).unwrap_err();
+
+    assert!(is_protocol_version_mismatch(&error));
+    assert!(error.to_string().contains(&format!("version {newer}")), "{error}");
+
+    let event = encode_control_message(&ServiceEvent::Ack).unwrap();
+    let decoded: ServiceEvent = decode_control_message(&event).unwrap();
+    assert_eq!(decoded, ServiceEvent::Ack);
 }

@@ -3,13 +3,20 @@ use std::io::{self, Read, Write};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
-use zeroize::Zeroize as _;
+use zeroize::{Zeroize as _, Zeroizing};
 
 pub mod display;
 
 pub const CONTROL_PIPE_ENV: &str = "IRONRDP_WTS_CONTROL_PIPE";
 pub const DEFAULT_CONTROL_PIPE_NAME: &str = "IronRdpWtsControl";
 pub const DEFAULT_MAX_FRAME_SIZE: usize = 64 * 1024;
+
+/// The version of the control-pipe protocol between the provider DLL and the companion service.
+///
+/// Every command and every answer carries it, and each side refuses a message with another version or
+/// none, so a provider and a service built from different commits fail with a clear error instead of
+/// misreading each other. Raise it whenever a [`ProviderCommand`] or [`ServiceEvent`] changes.
+pub const CONTROL_PROTOCOL_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -355,4 +362,93 @@ pub fn read_json_message<T: DeserializeOwned>(reader: &mut impl Read, max_frame_
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("failed to decode message: {error}")));
     payload.zeroize();
     message
+}
+
+/// The error a control message with another protocol version, or none, decodes to.
+///
+/// [`is_protocol_version_mismatch`] recognizes it inside an [`io::Error`].
+#[derive(Debug)]
+pub struct ProtocolVersionMismatch {
+    /// The version the peer sent; `None` for a peer that predates versioning.
+    pub peer_version: Option<u32>,
+}
+
+impl core::fmt::Display for ProtocolVersionMismatch {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.peer_version {
+            Some(version) => write!(f, "the peer speaks control protocol version {version}")?,
+            None => f.write_str("the peer sent no control protocol version")?,
+        }
+        write!(
+            f,
+            ", this build speaks version {CONTROL_PROTOCOL_VERSION}; install the provider and the service from the same build"
+        )
+    }
+}
+
+impl core::error::Error for ProtocolVersionMismatch {}
+
+/// Whether `error` reports a control message with another protocol version.
+pub fn is_protocol_version_mismatch(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<ProtocolVersionMismatch>())
+}
+
+#[derive(Serialize)]
+struct VersionedMessage<'a, T> {
+    protocol_version: u32,
+    #[serde(flatten)]
+    message: &'a T,
+}
+
+#[derive(Deserialize)]
+struct VersionHeader {
+    protocol_version: Option<u32>,
+}
+
+/// Serializes a control message with [`CONTROL_PROTOCOL_VERSION`]; the buffer is wiped when dropped.
+pub fn encode_control_message<T: Serialize>(message: &T) -> io::Result<Zeroizing<Vec<u8>>> {
+    serde_json::to_vec(&VersionedMessage {
+        protocol_version: CONTROL_PROTOCOL_VERSION,
+        message,
+    })
+    .map(Zeroizing::new)
+    .map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("failed to serialize message: {error}"),
+        )
+    })
+}
+
+/// Decodes a control message, refusing one whose protocol version is not [`CONTROL_PROTOCOL_VERSION`].
+///
+/// The version is checked first, so a message from a newer peer is refused for its version rather
+/// than for a command this build does not know.
+pub fn decode_control_message<T: DeserializeOwned>(payload: &[u8]) -> io::Result<T> {
+    let header: VersionHeader = serde_json::from_slice(payload)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("failed to decode message: {error}")))?;
+    if header.protocol_version != Some(CONTROL_PROTOCOL_VERSION) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            ProtocolVersionMismatch {
+                peer_version: header.protocol_version,
+            },
+        ));
+    }
+
+    serde_json::from_slice(payload)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("failed to decode message: {error}")))
+}
+
+/// Writes a control message as a frame; see [`encode_control_message`].
+pub fn write_control_message<T: Serialize>(writer: &mut impl Write, message: &T) -> io::Result<()> {
+    write_frame(writer, &encode_control_message(message)?)
+}
+
+/// Reads a control message from a frame; see [`decode_control_message`]. The buffer is wiped afterwards.
+pub fn read_control_message<T: DeserializeOwned>(reader: &mut impl Read, max_frame_size: usize) -> io::Result<T> {
+    let payload = Zeroizing::new(read_frame(reader, max_frame_size)?);
+    decode_control_message(&payload)
 }

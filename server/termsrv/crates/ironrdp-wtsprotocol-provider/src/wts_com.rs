@@ -20,7 +20,7 @@ use std::thread;
 
 use ironrdp_wtsprotocol_ipc::{
     DEFAULT_MAX_FRAME_SIZE, ProviderCommand, RemoteAppSettings, ServiceEvent, default_pipe_name, pipe_path,
-    read_json_message, resolve_pipe_name_from_env, write_json_message,
+    read_control_message, resolve_pipe_name_from_env, write_control_message,
 };
 use parking_lot::Mutex;
 use tracing::{debug, info, warn};
@@ -1424,7 +1424,7 @@ impl ProviderControlBridge {
 
             // The companion impersonates the client before reading, which only works once data is
             // in the pipe, so the command is written here; a small frame never blocks on the pipe buffer.
-            write_json_message(&mut pipe, command)
+            write_control_message(&mut pipe, command)
                 .map_err(|error| io_error_to_windows_error(error, "failed to send control command"))?;
 
             // TermService calls the provider while holding its own locks, and the companion may be
@@ -1441,7 +1441,7 @@ impl ProviderControlBridge {
             thread::Builder::new()
                 .name("ironrdp-control-pipe-read".to_owned())
                 .spawn(move || {
-                    let result = read_json_message::<ServiceEvent>(&mut pipe, DEFAULT_MAX_FRAME_SIZE)
+                    let result = read_control_message::<ServiceEvent>(&mut pipe, DEFAULT_MAX_FRAME_SIZE)
                         .map_err(|error| io_error_to_windows_error(error, "failed to read control response"));
                     let _ = response_tx.send(result);
                 })
@@ -5736,7 +5736,7 @@ mod native_channel_tests {
     use std::thread;
 
     use ironrdp_wtsprotocol_ipc::{
-        DEFAULT_MAX_FRAME_SIZE, ProviderCommand, ServiceEvent, read_json_message, write_json_message,
+        DEFAULT_MAX_FRAME_SIZE, ProviderCommand, ServiceEvent, read_control_message, write_control_message,
     };
     use parking_lot::Mutex;
     use windows::Win32::Foundation::{E_NOTIMPL, E_UNEXPECTED, ERROR_PIPE_CONNECTED, HANDLE};
@@ -5786,11 +5786,11 @@ mod native_channel_tests {
                         "wait for the provider to connect"
                     );
                 }
-                let command = read_json_message::<ProviderCommand>(&mut pipe, DEFAULT_MAX_FRAME_SIZE)
+                let command = read_control_message::<ProviderCommand>(&mut pipe, DEFAULT_MAX_FRAME_SIZE)
                     .expect("read the provider command");
                 commands_tx.send(command).expect("report the provider command");
                 if let Reply::Event(event) = reply {
-                    write_json_message(&mut pipe, &event).expect("write the reply");
+                    write_control_message(&mut pipe, &event).expect("write the reply");
                     // Returns once the provider has read the reply.
                     pipe.sync_all().expect("flush the reply");
                 }
@@ -6014,7 +6014,7 @@ mod native_channel_tests {
                     if let Err(error) = unsafe { ConnectNamedPipe(HANDLE(pipe.as_raw_handle()), None) } {
                         assert_eq!(error.code(), HRESULT::from_win32(ERROR_PIPE_CONNECTED.0));
                     }
-                    let command = read_json_message::<ProviderCommand>(&mut pipe, DEFAULT_MAX_FRAME_SIZE)
+                    let command = read_control_message::<ProviderCommand>(&mut pipe, DEFAULT_MAX_FRAME_SIZE)
                         .expect("read listener command");
                     let stopping = matches!(command, ProviderCommand::StopListen { .. });
                     let reply = match command {
@@ -6052,7 +6052,7 @@ mod native_channel_tests {
                         }
                         other => panic!("unexpected listener command: {other:?}"),
                     };
-                    write_json_message(&mut pipe, &reply).expect("reply to listener command");
+                    write_control_message(&mut pipe, &reply).expect("reply to listener command");
                     pipe.sync_all().expect("wait for the listener to read the reply");
                     if stopping {
                         break;
@@ -6176,7 +6176,7 @@ mod native_channel_tests {
                     let first_offer = Arc::clone(&server_first_offer);
                     let closed = Arc::clone(&server_closed);
                     thread::spawn(move || {
-                        let Ok(command) = read_json_message::<ProviderCommand>(&mut pipe, DEFAULT_MAX_FRAME_SIZE)
+                        let Ok(command) = read_control_message::<ProviderCommand>(&mut pipe, DEFAULT_MAX_FRAME_SIZE)
                         else {
                             return;
                         };
@@ -6228,7 +6228,7 @@ mod native_channel_tests {
                                 message: format!("unexpected command {}", other.kind()),
                             },
                         };
-                        let _ = write_json_message(&mut pipe, &reply);
+                        let _ = write_control_message(&mut pipe, &reply);
                         let _ = pipe.sync_all();
                     });
                 }
@@ -7490,7 +7490,7 @@ mod native_channel_tests {
         let server = thread::spawn(move || {
             // SAFETY: The handle belongs to the live pipe server instance owned by `pipe`.
             let _ = unsafe { ConnectNamedPipe(HANDLE(pipe.as_raw_handle()), None) };
-            let command = read_json_message::<ProviderCommand>(&mut pipe, DEFAULT_MAX_FRAME_SIZE);
+            let command = read_control_message::<ProviderCommand>(&mut pipe, DEFAULT_MAX_FRAME_SIZE);
             received_tx
                 .send(command.is_ok())
                 .expect("report what the provider sent");
@@ -7544,6 +7544,45 @@ mod native_channel_tests {
         assert!(well_known(WinBuiltinAdministratorsSid), "Administrators is accepted");
         assert!(!ordinary_user, "an ordinary user is refused");
         assert!(!well_known(WinNetworkServiceSid), "NetworkService is refused");
+    }
+
+    // oracle: mutant a provider reads the answer of a service built from another commit as if it were its own.
+    #[test]
+    fn an_answer_without_the_protocol_version_is_refused() {
+        let name = unique_name("IronRdpProviderOldService");
+        let mut pipe = server_pipe(&name, false);
+        let (versioned_tx, versioned) = mpsc::channel();
+        let server = thread::spawn(move || {
+            // SAFETY: The handle belongs to the live pipe server instance owned by `pipe`.
+            let _ = unsafe { ConnectNamedPipe(HANDLE(pipe.as_raw_handle()), None) };
+            let command = read_control_message::<ProviderCommand>(&mut pipe, DEFAULT_MAX_FRAME_SIZE);
+            versioned_tx
+                .send(command.is_ok())
+                .expect("report the command's version");
+            // A service from before the protocol version answers without one.
+            ironrdp_wtsprotocol_ipc::write_json_message(&mut pipe, &ServiceEvent::Ack).expect("write the answer");
+            pipe.sync_all().expect("flush the answer");
+        });
+        let bridge = ProviderControlBridge {
+            pipe_name: Some(name),
+            optional_connection: false,
+            accept_own_account: true,
+        };
+
+        let result = bridge.send_command(&ProviderCommand::CloseConnection { connection_id: 1 });
+
+        server.join().expect("the test server completes");
+        assert_eq!(
+            versioned.recv_timeout(COMMAND_TIMEOUT),
+            Ok(true),
+            "the command carries the protocol version"
+        );
+        let error = result.expect_err("an unversioned answer is refused");
+        assert!(
+            error.message().contains("control protocol version"),
+            "the error names the version mismatch: {}",
+            error.message()
+        );
     }
 
     // oracle: mutant accepting another connection's capabilities crosses the per-connection authorization boundary.

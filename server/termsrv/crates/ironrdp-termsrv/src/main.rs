@@ -55,8 +55,9 @@ mod windows_main {
     };
     use ironrdp_wtsprotocol_ipc::display::{DISPLAY_REQUEST_DIRECTORY, DisplaySize};
     use ironrdp_wtsprotocol_ipc::{
-        DEFAULT_MAX_FRAME_SIZE, ProviderCommand, ServiceEvent, default_pipe_name, pipe_path, read_async_frame,
-        resolve_pipe_name_from_env, write_async_frame,
+        DEFAULT_MAX_FRAME_SIZE, ProviderCommand, ServiceEvent, decode_control_message, default_pipe_name,
+        encode_control_message, is_protocol_version_mismatch, pipe_path, read_async_frame, resolve_pipe_name_from_env,
+        write_async_frame,
     };
     use rustls_cng::signer::CngSigningKey;
     use rustls_cng::store::{CertStore, CertStoreType};
@@ -7152,19 +7153,29 @@ mod windows_main {
             Err(error) => return Err(error),
         };
 
-        let command = serde_json::from_slice(&payload)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("failed to parse command: {error}")))?;
+        let command = match decode_control_message(&payload) {
+            Ok(command) => command,
+            Err(error) if is_protocol_version_mismatch(&error) => {
+                // Tell a provider from another build why it is refused before closing the connection.
+                let refusal = ServiceEvent::Error {
+                    message: error.to_string(),
+                };
+                let _ = write_event(pipe, &refusal).await;
+                return Err(error);
+            }
+            Err(error) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("failed to parse command: {error}"),
+                ));
+            }
+        };
 
         Ok(Some(command))
     }
 
     async fn write_event(pipe: &mut named_pipe::NamedPipeServer, event: &ServiceEvent) -> io::Result<()> {
-        let payload = serde_json::to_vec(event).map_err(|error| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("failed to serialize event: {error}"),
-            )
-        })?;
+        let payload = encode_control_message(event)?;
 
         write_async_frame(pipe, &payload, DEFAULT_MAX_FRAME_SIZE).await
     }
