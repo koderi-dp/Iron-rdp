@@ -31,15 +31,16 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiGetDeviceInstanceIdW, SetupDiGetDeviceInterfaceDetailW, SetupDiGetDeviceRegistryPropertyW,
 };
 use windows::Win32::Foundation::{
-    CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, CloseHandle, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL,
-    E_OUTOFMEMORY as E_OUTOFMEMORY_WIN32, E_POINTER, E_UNEXPECTED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER,
-    ERROR_NO_MORE_ITEMS, ERROR_NO_TOKEN, ERROR_PATH_NOT_FOUND, ERROR_SEM_TIMEOUT, GetLastError, HANDLE, HANDLE_PTR,
-    HLOCAL, LocalFree, WIN32_ERROR,
+    CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, CloseHandle, E_ACCESSDENIED, E_INVALIDARG, E_NOINTERFACE,
+    E_NOTIMPL, E_OUTOFMEMORY as E_OUTOFMEMORY_WIN32, E_POINTER, E_UNEXPECTED, ERROR_FILE_NOT_FOUND,
+    ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS, ERROR_NO_TOKEN, ERROR_PATH_NOT_FOUND, ERROR_SEM_TIMEOUT,
+    GetLastError, HANDLE, HANDLE_PTR, HLOCAL, LocalFree, WIN32_ERROR,
 };
-use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT};
 use windows::Win32::Security::{
-    DuplicateTokenEx, IsValidSecurityDescriptor, LookupAccountNameW, PSECURITY_DESCRIPTOR, PSID, RevertToSelf,
-    SID_NAME_USE, SecurityImpersonation, TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY, TokenImpersonation,
+    DuplicateTokenEx, IsValidSecurityDescriptor, IsWellKnownSid, LookupAccountNameW, OWNER_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, RevertToSelf, SID_NAME_USE, SecurityImpersonation, TOKEN_DUPLICATE, TOKEN_IMPERSONATE,
+    TOKEN_QUERY, TokenImpersonation, WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -904,6 +905,9 @@ struct ListenerWorker {
 struct ProviderControlBridge {
     pipe_name: Option<String>,
     optional_connection: bool,
+    /// Lets a test serve the control pipe from its own account; release builds accept only LocalSystem.
+    #[cfg(test)]
+    accept_own_account: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -923,12 +927,16 @@ impl ProviderControlBridge {
             return Self {
                 pipe_name: Some(pipe_name),
                 optional_connection: false,
+                #[cfg(test)]
+                accept_own_account: false,
             };
         }
 
         Self {
             pipe_name: Some(default_pipe_name()),
             optional_connection: true,
+            #[cfg(test)]
+            accept_own_account: false,
         }
     }
 
@@ -1333,7 +1341,12 @@ impl ProviderControlBridge {
                 }
             ));
 
-            let pipe_result = OpenOptions::new().read(true).write(true).open(&full_pipe_name);
+            // Identification level: the server may learn who the provider is but cannot act as it.
+            let pipe_result = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0)
+                .open(&full_pipe_name);
 
             let mut pipe = match pipe_result {
                 Ok(pipe) => pipe,
@@ -1375,6 +1388,17 @@ impl ProviderControlBridge {
                     return Err(io_error_to_windows_error(error, "failed to connect to control pipe"));
                 }
             };
+
+            // The answers carry passwords, so only a pipe created with administrative rights is asked.
+            if let Err(error) = self.verify_pipe_server(&pipe) {
+                debug_log_line(&format!(
+                    "ProviderControlBridge::send_command untrusted_server pipe={} command={} error={}",
+                    full_pipe_name,
+                    command.kind(),
+                    error
+                ));
+                return Err(error);
+            }
 
             // The companion impersonates the client before reading, which only works once data is
             // in the pipe, so the command is written here; a small frame never blocks on the pipe buffer.
@@ -1436,6 +1460,144 @@ impl ProviderControlBridge {
             error,
             "failed to connect to control pipe after retries",
         ))
+    }
+
+    /// Accepts the control pipe only if its owner is LocalSystem or the built-in Administrators group.
+    ///
+    /// The owner of a pipe is the default owner of the token that created it: LocalSystem's token has
+    /// Administrators as its default owner, and a process can make an object owned only by a SID in its
+    /// token that may own objects, so a process without administrative rights cannot create a pipe owned
+    /// by either. This proves that the pipe was created by a process with administrative rights; it does
+    /// not prove which program created it.
+    ///
+    /// The owner is read through the provider's own handle, which needs READ_CONTROL; the pipe is opened
+    /// for generic read, which includes it. The server's process is not opened: NetworkService, which
+    /// TermService runs as, is denied that on LocalSystem services.
+    #[cfg_attr(
+        not(test),
+        expect(clippy::unused_self, reason = "only tests may accept another account")
+    )]
+    fn verify_pipe_server(&self, pipe: &File) -> windows_core::Result<()> {
+        let owner = PipeOwner::read(HANDLE(pipe.as_raw_handle()))?;
+        // SAFETY: `owner` keeps the security descriptor that holds the SID alive.
+        if unsafe { is_trusted_pipe_owner(owner.sid()) } {
+            return Ok(());
+        }
+
+        #[cfg(test)]
+        if self.accept_own_account && test_account::is_current_user(owner.sid())? {
+            return Ok(());
+        }
+
+        Err(windows_core::Error::new(
+            E_ACCESSDENIED,
+            "the control pipe is not owned by LocalSystem or Administrators",
+        ))
+    }
+}
+
+/// The owner of a pipe, read through a handle to it.
+struct PipeOwner {
+    descriptor: PSECURITY_DESCRIPTOR,
+    owner: PSID,
+}
+
+impl PipeOwner {
+    /// Fails closed with `E_ACCESSDENIED` when the owner cannot be read, for instance without READ_CONTROL.
+    fn read(pipe: HANDLE) -> windows_core::Result<Self> {
+        let mut owner = PSID::default();
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: `pipe` is a live handle, and the outputs are writable; the descriptor is freed by Drop.
+        let status = unsafe {
+            GetSecurityInfo(
+                pipe,
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                Some(&mut owner),
+                None,
+                None,
+                None,
+                Some(&mut descriptor),
+            )
+        };
+        let pipe_owner = Self { descriptor, owner };
+        if status != WIN32_ERROR(0) || pipe_owner.owner.0.is_null() {
+            return Err(windows_core::Error::new(
+                E_ACCESSDENIED,
+                format!(
+                    "cannot read the owner of the control pipe (error {}), so it is refused",
+                    status.0
+                ),
+            ));
+        }
+        Ok(pipe_owner)
+    }
+
+    fn sid(&self) -> PSID {
+        self.owner
+    }
+}
+
+impl Drop for PipeOwner {
+    fn drop(&mut self) {
+        if !self.descriptor.0.is_null() {
+            // SAFETY: GetSecurityInfo allocated the descriptor with LocalAlloc; nothing else frees it.
+            let _ = unsafe { LocalFree(Some(HLOCAL(self.descriptor.0))) };
+        }
+    }
+}
+
+/// Whether a pipe owned by `owner` may serve the control pipe; see `verify_pipe_server`.
+///
+/// # Safety
+///
+/// `owner` must point to a valid SID.
+unsafe fn is_trusted_pipe_owner(owner: PSID) -> bool {
+    // SAFETY: The caller passes a valid SID.
+    unsafe {
+        IsWellKnownSid(owner, WinLocalSystemSid).as_bool()
+            || IsWellKnownSid(owner, WinBuiltinAdministratorsSid).as_bool()
+    }
+}
+
+/// Lets tests accept a pipe they created themselves, which their own account owns.
+#[cfg(test)]
+mod test_account {
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+
+    use windows::Win32::Foundation::{E_UNEXPECTED, HANDLE};
+    use windows::Win32::Security::{EqualSid, GetTokenInformation, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    pub(super) fn is_current_user(sid: PSID) -> windows_core::Result<bool> {
+        let user = current_user()?;
+        // SAFETY: `user` holds an aligned TOKEN_USER whose SID points into the same buffer; `sid` is valid.
+        Ok(unsafe { EqualSid((*user.as_ptr().cast::<TOKEN_USER>()).User.Sid, sid) }.is_ok())
+    }
+
+    /// The `TOKEN_USER` of this process, in a buffer aligned for it.
+    fn current_user() -> windows_core::Result<Vec<u64>> {
+        let mut token = HANDLE::default();
+        // SAFETY: GetCurrentProcess returns a pseudo-handle, and `token` is a writable output.
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }?;
+        // SAFETY: OpenProcessToken returned a new handle that nothing else owns.
+        let token = unsafe { OwnedHandle::from_raw_handle(token.0) };
+        let mut size = 0u32;
+        // SAFETY: A size query with no buffer; the call fails with ERROR_INSUFFICIENT_BUFFER and sets `size`.
+        let _ = unsafe { GetTokenInformation(HANDLE(token.as_raw_handle()), TokenUser, None, 0, &mut size) };
+        let size_bytes = usize::try_from(size).map_err(|_| windows_core::Error::from_hresult(E_UNEXPECTED))?;
+        let mut buffer = vec![0u64; size_bytes.div_ceil(size_of::<u64>()).max(1)];
+        // SAFETY: `buffer` is aligned for TOKEN_USER and at least `size` bytes long.
+        unsafe {
+            GetTokenInformation(
+                HANDLE(token.as_raw_handle()),
+                TokenUser,
+                Some(buffer.as_mut_ptr().cast()),
+                size,
+                &mut size,
+            )
+        }?;
+        Ok(buffer)
     }
 }
 
@@ -5561,6 +5723,7 @@ mod native_channel_tests {
                 bridge: ProviderControlBridge {
                     pipe_name: Some(name),
                     optional_connection: false,
+                    accept_own_account: true,
                 },
                 commands,
             }
@@ -5647,6 +5810,7 @@ mod native_channel_tests {
         ProviderControlBridge {
             pipe_name: None,
             optional_connection: true,
+            accept_own_account: false,
         }
     }
 
@@ -5761,6 +5925,7 @@ mod native_channel_tests {
             listener.control_bridge = ProviderControlBridge {
                 pipe_name: Some(pipe_name.clone()),
                 optional_connection: false,
+                accept_own_account: true,
             };
             let listener: IWRdsProtocolListener = listener.into();
             let (notifications, incoming) = mpsc::channel();
@@ -6859,6 +7024,80 @@ mod native_channel_tests {
             assert!(IsTokenRestricted(HANDLE(after.as_raw_handle())).is_ok());
             result
         }
+    }
+
+    // oracle: mutant the provider asks any process that serves the pipe name, so a non-SYSTEM service could
+    // answer the credentials request or squat on the name.
+    #[test]
+    #[expect(clippy::print_stdout, reason = "a skipped test says so in the test output")]
+    fn a_control_pipe_served_by_a_non_system_account_is_refused() {
+        let name = unique_name("IronRdpProviderUntrustedControl");
+        let mut pipe = server_pipe(&name, false);
+        let owner = super::PipeOwner::read(HANDLE(pipe.as_raw_handle())).expect("read the test pipe's owner");
+        // SAFETY: `owner` keeps the security descriptor that holds the SID alive.
+        if unsafe { super::is_trusted_pipe_owner(owner.sid()) } {
+            println!("SKIPPED: the test runs elevated, so its pipe is owned by Administrators, which is trusted");
+            return;
+        }
+        drop(owner);
+        let (received_tx, received) = mpsc::channel();
+        let server = thread::spawn(move || {
+            // SAFETY: The handle belongs to the live pipe server instance owned by `pipe`.
+            let _ = unsafe { ConnectNamedPipe(HANDLE(pipe.as_raw_handle()), None) };
+            let command = read_json_message::<ProviderCommand>(&mut pipe, DEFAULT_MAX_FRAME_SIZE);
+            received_tx
+                .send(command.is_ok())
+                .expect("report what the provider sent");
+        });
+        let bridge = ProviderControlBridge {
+            pipe_name: Some(name),
+            optional_connection: false,
+            accept_own_account: false,
+        };
+
+        let result = bridge.send_command(&ProviderCommand::GetConnectionCredentials { connection_id: 1 });
+
+        server.join().expect("the test server completes");
+        assert_eq!(result.map_err(|error| error.code()), Err(super::E_ACCESSDENIED));
+        assert_eq!(
+            received.recv_timeout(COMMAND_TIMEOUT),
+            Ok(false),
+            "the provider sends no command to an untrusted server"
+        );
+    }
+
+    // oracle: mutant the owner check accepts a pipe that an account without administrative rights created, or
+    // refuses the LocalSystem service whose pipes Administrators own.
+    #[test]
+    fn only_local_system_and_administrators_may_own_the_control_pipe() {
+        use windows::Win32::Security::Authorization::ConvertStringSidToSidW;
+        use windows::Win32::Security::{
+            CreateWellKnownSid, PSID, WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+            WinNetworkServiceSid,
+        };
+        use windows_core::w;
+
+        fn well_known(kind: WELL_KNOWN_SID_TYPE) -> bool {
+            let mut sid = [0u32; 17];
+            let mut size = u32::try_from(size_of_val(&sid)).unwrap();
+            // SAFETY: The buffer is writable and `size` holds its length.
+            unsafe { CreateWellKnownSid(kind, None, Some(PSID(sid.as_mut_ptr().cast())), &mut size) }.unwrap();
+            // SAFETY: The buffer holds the SID just built.
+            unsafe { super::is_trusted_pipe_owner(PSID(sid.as_mut_ptr().cast())) }
+        }
+
+        let mut user = PSID::default();
+        // SAFETY: The string is a valid SID and `user` is a writable output, freed below.
+        unsafe { ConvertStringSidToSidW(w!("S-1-5-21-1000000000-2000000000-3000000000-1001"), &mut user) }.unwrap();
+        // SAFETY: `user` is the SID just built.
+        let ordinary_user = unsafe { super::is_trusted_pipe_owner(user) };
+        // SAFETY: ConvertStringSidToSidW allocated the SID with LocalAlloc.
+        let _ = unsafe { super::LocalFree(Some(super::HLOCAL(user.0))) };
+
+        assert!(well_known(WinLocalSystemSid), "LocalSystem is accepted");
+        assert!(well_known(WinBuiltinAdministratorsSid), "Administrators is accepted");
+        assert!(!ordinary_user, "an ordinary user is refused");
+        assert!(!well_known(WinNetworkServiceSid), "NetworkService is refused");
     }
 
     // oracle: mutant accepting another connection's capabilities crosses the per-connection authorization boundary.
