@@ -1,9 +1,10 @@
 use ironrdp_wtsprotocol_ipc::{
-    DEFAULT_MAX_FRAME_SIZE, ProviderCommand, read_async_frame, read_json_message, write_async_frame, write_frame,
-    write_json_message,
+    DEFAULT_MAX_FRAME_SIZE, ProviderCommand, ServiceEvent, read_async_frame, read_json_message, write_async_frame,
+    write_frame, write_json_message,
 };
 use serde as _;
 use serde_json as _;
+use zeroize as _;
 
 // oracle: mutant a companion upgraded before the provider DLL must treat a frame without the flag as a dynamic open.
 #[test]
@@ -123,4 +124,22 @@ async fn async_frame_reader_rejects_oversized_lengths_before_reading_the_body() 
 
     let error = read_async_frame(&mut reader, 16).await.unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+}
+
+// oracle: mutant a derived `Debug` prints the user name, domain or password of a credentials event into a log line.
+#[test]
+fn debug_output_of_a_credentials_event_contains_no_credential() {
+    let event = ServiceEvent::ConnectionCredentials {
+        connection_id: 4,
+        username: "fake-user-name".to_owned(),
+        domain: "FAKE-DOMAIN".to_owned(),
+        password: "fake-password".to_owned(),
+    };
+
+    let printed = format!("{event:?} {event:#?}");
+
+    assert!(printed.contains("ConnectionCredentials"), "the variant is still named");
+    for secret in ["fake-user-name", "FAKE-DOMAIN", "fake-password"] {
+        assert!(!printed.contains(secret), "Debug output names a credential field");
+    }
 }

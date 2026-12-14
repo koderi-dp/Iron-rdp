@@ -3,6 +3,7 @@ use std::io::{self, Read, Write};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use zeroize::Zeroize as _;
 
 pub mod display;
 
@@ -89,7 +90,8 @@ impl ProviderCommand {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// `Debug` is written by hand: [`ServiceEvent::ConnectionCredentials`] carries a password.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServiceEvent {
     Ack,
@@ -140,6 +142,61 @@ pub enum ServiceEvent {
     Error {
         message: String,
     },
+}
+
+impl core::fmt::Debug for ServiceEvent {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Ack => f.write_str("Ack"),
+            Self::ListenerStarted { listener_name } => f
+                .debug_struct("ListenerStarted")
+                .field("listener_name", listener_name)
+                .finish(),
+            Self::ListenerStopped { listener_name } => f
+                .debug_struct("ListenerStopped")
+                .field("listener_name", listener_name)
+                .finish(),
+            Self::IncomingConnection {
+                listener_name,
+                connection_id,
+                peer_addr,
+            } => f
+                .debug_struct("IncomingConnection")
+                .field("listener_name", listener_name)
+                .field("connection_id", connection_id)
+                .field("peer_addr", peer_addr)
+                .finish(),
+            Self::NoIncoming => f.write_str("NoIncoming"),
+            Self::ConnectionReady { connection_id } => f
+                .debug_struct("ConnectionReady")
+                .field("connection_id", connection_id)
+                .finish(),
+            Self::RemoteAppSettings {
+                connection_id,
+                settings,
+            } => f
+                .debug_struct("RemoteAppSettings")
+                .field("connection_id", connection_id)
+                .field("settings", settings)
+                .finish(),
+            Self::ConnectionBroken { connection_id, reason } => f
+                .debug_struct("ConnectionBroken")
+                .field("connection_id", connection_id)
+                .field("reason", reason)
+                .finish(),
+            // No field: the user name and domain identify the user, and the password is secret.
+            Self::ConnectionCredentials { .. } => f.debug_struct("ConnectionCredentials").finish_non_exhaustive(),
+            Self::NoCredentials { connection_id } => f
+                .debug_struct("NoCredentials")
+                .field("connection_id", connection_id)
+                .finish(),
+            Self::VirtualChannelReady { pipe_name } => f
+                .debug_struct("VirtualChannelReady")
+                .field("pipe_name", pipe_name)
+                .finish(),
+            Self::Error { message } => f.debug_struct("Error").field("message", message).finish(),
+        }
+    }
 }
 
 impl ServiceEvent {
@@ -276,20 +333,26 @@ pub async fn write_async_frame(
     writer.write_all(payload).await
 }
 
+/// Writes a message as a JSON frame; the serialized copy, which may hold a password, is wiped afterwards.
 pub fn write_json_message<T: Serialize>(writer: &mut impl Write, message: &T) -> io::Result<()> {
-    let payload = serde_json::to_vec(message).map_err(|error| {
+    let mut payload = serde_json::to_vec(message).map_err(|error| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("failed to serialize message: {error}"),
         )
     })?;
 
-    write_frame(writer, &payload)
+    let result = write_frame(writer, &payload);
+    payload.zeroize();
+    result
 }
 
+/// Reads a JSON frame; the buffer it was read into, which may hold a password, is wiped afterwards.
 pub fn read_json_message<T: DeserializeOwned>(reader: &mut impl Read, max_frame_size: usize) -> io::Result<T> {
-    let payload = read_frame(reader, max_frame_size)?;
+    let mut payload = read_frame(reader, max_frame_size)?;
 
-    serde_json::from_slice(&payload)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("failed to decode message: {error}")))
+    let message = serde_json::from_slice(&payload)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("failed to decode message: {error}")));
+    payload.zeroize();
+    message
 }

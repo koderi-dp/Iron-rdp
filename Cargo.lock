@@ -4043,6 +4043,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -4054,6 +4055,7 @@ dependencies = [
  "tracing",
  "windows",
  "windows-core",
+ "zeroize",
 ]
 
 [[package]]

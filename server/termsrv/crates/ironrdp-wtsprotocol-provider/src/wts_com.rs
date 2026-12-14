@@ -76,6 +76,7 @@ use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::Threading::{GetCurrentThread, OpenThreadToken, SetThreadToken};
 use windows::core::AgileReference;
 use windows_core::{BOOL, GUID, HRESULT, IUnknown, IUnknownImpl, Interface as _, PCSTR, PCWSTR, PWSTR, implement};
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::connection::{ConnectionLifecycleState, ProtocolConnection};
 use crate::listener::ProtocolListener;
@@ -568,6 +569,40 @@ fn lookup_account_sid_string(username: &str, domain: &str) -> windows_core::Resu
 
 const DEBUG_LOG_PATH_ENV: &str = "IRONRDP_WTS_PROVIDER_DEBUG_LOG";
 static DEBUG_LOG_FILE: OnceLock<Option<Mutex<File>>> = OnceLock::new();
+
+/// A connection's logon credentials, wiped when dropped.
+///
+/// There is no `Debug`, so they cannot be printed by accident.
+#[derive(Clone)]
+struct ConnectionCredentials {
+    username: String,
+    domain: String,
+    password: String,
+}
+
+impl ConnectionCredentials {
+    /// The same credentials in the form Winlogon expects; see [`normalize_winlogon_credentials`].
+    fn for_winlogon(&self) -> Self {
+        let (username, domain) = normalize_winlogon_credentials(&self.username, &self.domain);
+        Self {
+            username,
+            domain,
+            password: self.password.clone(),
+        }
+    }
+
+    fn fields(&self) -> (&str, &str, &str) {
+        (&self.username, &self.domain, &self.password)
+    }
+}
+
+impl Drop for ConnectionCredentials {
+    fn drop(&mut self) {
+        self.username.zeroize();
+        self.domain.zeroize();
+        self.password.zeroize();
+    }
+}
 
 fn normalize_winlogon_credentials(username: &str, domain: &str) -> (String, String) {
     let username = username.trim();
@@ -1119,7 +1154,7 @@ impl ProviderControlBridge {
     /// Tolerates transient pipe I/O errors (the companion service may restart its pipe server).
     /// Returns `(username, domain, password)` on success, or `None` when no credentials are
     /// available after the timeout.
-    fn get_connection_credentials(&self, connection_id: u32) -> windows_core::Result<Option<(String, String, String)>> {
+    fn get_connection_credentials(&self, connection_id: u32) -> windows_core::Result<Option<ConnectionCredentials>> {
         let mut last_pipe_error: Option<windows_core::Error> = None;
 
         for poll in 0..60 {
@@ -1155,7 +1190,11 @@ impl ProviderControlBridge {
                     debug_log_line(&format!(
                         "get_connection_credentials ok connection_id={connection_id} poll={poll} username={username} domain={domain}"
                     ));
-                    return Ok(Some((username, domain, password)));
+                    return Ok(Some(ConnectionCredentials {
+                        username,
+                        domain,
+                        password,
+                    }));
                 }
                 ServiceEvent::NoCredentials { .. } => {
                     if poll == 0 {
@@ -1942,14 +1981,12 @@ impl IWRdsProtocolListener_Impl for ComProtocolListener_Impl {
                     // The connection keeps what this fetch returned: the companion may hand the
                     // credentials out only once, and TermService asks for them several times.
                     let credentials = match control_bridge.get_connection_credentials(incoming.connection_id) {
-                        Ok(Some((username, domain, password))) => {
+                        Ok(Some(credentials)) => {
                             debug_log_line(&format!(
                                 "OnConnected credential gate satisfied connection_id={} user={} domain={}",
-                                incoming.connection_id, username, domain,
+                                incoming.connection_id, credentials.username, credentials.domain,
                             ));
-                            let (winlogon_username, winlogon_domain) =
-                                normalize_winlogon_credentials(&username, &domain);
-                            (winlogon_username, winlogon_domain, password)
+                            credentials.for_winlogon()
                         }
                         Ok(None) => {
                             debug_log_line(&format!(
@@ -2438,7 +2475,7 @@ struct ComProtocolConnection {
     idd_driver_load_notified: AtomicBool,
     driver_handle_raw: AtomicUsize,
     ready_notified: Mutex<bool>,
-    cached_credentials: Mutex<Option<(String, String, String)>>,
+    cached_credentials: Mutex<Option<ConnectionCredentials>>,
     last_input_time: Mutex<u64>,
     video_handle: Mutex<Option<HANDLE>>,
     session_impersonation_token: Mutex<Option<(u32, HANDLE)>>,
@@ -2640,7 +2677,7 @@ impl ComProtocolConnection {
         inner: Arc<ProtocolConnection>,
         connection_callback: Arc<Mutex<Option<AgileReference<IWRdsProtocolConnectionCallback>>>>,
         control_bridge: ProviderControlBridge,
-        credentials: Option<(String, String, String)>,
+        credentials: Option<ConnectionCredentials>,
     ) -> Self {
         Self {
             inner,
@@ -2808,7 +2845,7 @@ impl ComProtocolConnection {
     ) -> windows_core::Result<(*mut WRDS_SERIALIZED_USER_CREDENTIAL, u32)> {
         let credentials = self.connection_credentials(connection_id, source)?;
 
-        let Some((winlogon_username, winlogon_domain, password)) = credentials else {
+        let Some(credentials) = credentials else {
             debug_log_line(&format!(
                 "GetSerializedUserCredential no_credentials connection_id={connection_id} source={source}",
             ));
@@ -2817,15 +2854,18 @@ impl ComProtocolConnection {
                 "no CredSSP credentials available yet",
             ));
         };
+        let (winlogon_username, winlogon_domain, password) = credentials.fields();
 
-        let packed_username = if winlogon_domain.is_empty() || winlogon_username.contains('@') {
-            winlogon_username
+        let packed_username_owned = Zeroizing::new(if winlogon_domain.is_empty() || winlogon_username.contains('@') {
+            winlogon_username.to_owned()
         } else {
             format!(r"{winlogon_domain}\{winlogon_username}")
-        };
+        });
+        let packed_username: &str = &packed_username_owned;
 
-        let mut username_wide: Vec<u16> = packed_username.encode_utf16().chain(Some(0)).collect();
-        let mut password_wide: Vec<u16> = password.encode_utf16().chain(Some(0)).collect();
+        // The UTF-16 copies are wiped on every return path.
+        let mut username_wide = Zeroizing::new(packed_username.encode_utf16().chain(Some(0)).collect::<Vec<u16>>());
+        let mut password_wide = Zeroizing::new(password.encode_utf16().chain(Some(0)).collect::<Vec<u16>>());
         let mut packed_size = 0u32;
 
         // SAFETY: probing required size with null output buffer follows `CredPackAuthenticationBufferW` contract.
@@ -2888,8 +2928,10 @@ impl ComProtocolConnection {
                 "GetSerializedUserCredential pack failed connection_id={connection_id} user={packed_username} last_error={}",
                 error.0
             ));
-            // SAFETY: `packed_ptr` came from `CoTaskMemAlloc`.
+            // SAFETY: `packed_ptr` references `packed_len` bytes from `CoTaskMemAlloc` that nothing else
+            // references; a partly packed password is wiped before the memory goes back to the allocator.
             unsafe {
+                core::slice::from_raw_parts_mut(packed_ptr, packed_len).zeroize();
                 CoTaskMemFree(Some(packed_ptr.cast()));
             }
             return Err(windows_core::Error::from_hresult(HRESULT::from_win32(error.0)));
@@ -2899,7 +2941,10 @@ impl ComProtocolConnection {
         let wrapper_ptr = unsafe { CoTaskMemAlloc(size_of::<WRDS_SERIALIZED_USER_CREDENTIAL>()) }
             .cast::<WRDS_SERIALIZED_USER_CREDENTIAL>();
         if wrapper_ptr.is_null() {
+            // SAFETY: `packed_ptr` references `packed_len` bytes from `CoTaskMemAlloc` that nothing else
+            // references; the packed password is wiped before the memory goes back to the allocator.
             unsafe {
+                core::slice::from_raw_parts_mut(packed_ptr, packed_len).zeroize();
                 CoTaskMemFree(Some(packed_ptr.cast()));
             }
             return Err(windows_core::Error::new(
@@ -3948,7 +3993,7 @@ impl ComProtocolConnection {
         ])
     }
 
-    fn cached_connection_credentials(&self) -> Option<(String, String, String)> {
+    fn cached_connection_credentials(&self) -> Option<ConnectionCredentials> {
         self.cached_credentials.lock().clone()
     }
 
@@ -3956,7 +4001,7 @@ impl ComProtocolConnection {
         &self,
         connection_id: u32,
         source: &'static str,
-    ) -> windows_core::Result<Option<(String, String, String)>> {
+    ) -> windows_core::Result<Option<ConnectionCredentials>> {
         // The listener fetched the credentials once before announcing the connection; asking the
         // companion again would race with it forgetting them.
         let credentials = self.cached_connection_credentials();
@@ -4331,14 +4376,15 @@ impl IWRdsProtocolConnection_Impl for ComProtocolConnection_Impl {
         let credentials = self.connection_credentials(connection_id, "get_client_data")?;
 
         match credentials {
-            Some((winlogon_username, winlogon_domain, password)) => {
+            Some(credentials) => {
+                let (winlogon_username, winlogon_domain, password) = credentials.fields();
                 client_data.fInheritAutoLogon = BOOL(1);
                 client_data.fUsingSavedCreds = true;
                 client_data.fPromptForPassword = false;
 
-                copy_wide(&mut client_data.UserName, &winlogon_username);
-                copy_wide(&mut client_data.Domain, &winlogon_domain);
-                copy_wide(&mut client_data.Password, &password);
+                copy_wide(&mut client_data.UserName, winlogon_username);
+                copy_wide(&mut client_data.Domain, winlogon_domain);
+                copy_wide(&mut client_data.Password, password);
 
                 debug_log_line(&format!(
                     "IWRdsProtocolConnection::GetClientData filled_autologon_creds connection_id={connection_id} user={winlogon_username} domain={winlogon_domain}"
@@ -4442,7 +4488,7 @@ impl IWRdsProtocolConnection_Impl for ComProtocolConnection_Impl {
 
         let credentials = self.connection_credentials(connection_id, "get_user_credentials")?;
 
-        let Some((winlogon_username, winlogon_domain, password)) = credentials else {
+        let Some(credentials) = credentials else {
             debug_log_line(&format!(
                 "IWRdsProtocolConnection::GetUserCredentials no_credentials connection_id={connection_id}"
             ));
@@ -4451,13 +4497,14 @@ impl IWRdsProtocolConnection_Impl for ComProtocolConnection_Impl {
                 "no CredSSP credentials available yet",
             ));
         };
+        let (winlogon_username, winlogon_domain, password) = credentials.fields();
 
         // SAFETY: pusercreds is non-null and points to writable memory owned by TermService.
         let creds = unsafe { &mut *pusercreds };
         *creds = WTS_USER_CREDENTIAL::default();
-        copy_wide(&mut creds.UserName, &winlogon_username);
-        copy_wide(&mut creds.Domain, &winlogon_domain);
-        copy_wide(&mut creds.Password, &password);
+        copy_wide(&mut creds.UserName, winlogon_username);
+        copy_wide(&mut creds.Domain, winlogon_domain);
+        copy_wide(&mut creds.Password, password);
 
         debug_log_line(&format!(
             "IWRdsProtocolConnection::GetUserCredentials ok connection_id={connection_id} user={winlogon_username} domain={winlogon_domain}",
@@ -4893,6 +4940,8 @@ impl IWRdsProtocolConnection_Impl for ComProtocolConnection_Impl {
 
         *self.ready_notified.lock() = false;
         self.close_device_handles();
+        // Dropping the credentials wipes them.
+        drop(self.cached_credentials.lock().take());
         let result = self.inner.close().map_err(transition_error);
         self.release_connection_callback();
         result
@@ -5232,8 +5281,9 @@ impl IWRdsProtocolConnection_Impl for ComProtocolConnection_Impl {
             let _connection_id = self.inner.connection_id();
             let sid = self
                 .cached_connection_credentials()
-                .and_then(|(username, domain, _password)| {
-                    let (winlogon_username, winlogon_domain) = normalize_winlogon_credentials(&username, &domain);
+                .and_then(|credentials| {
+                    let (winlogon_username, winlogon_domain) =
+                        normalize_winlogon_credentials(&credentials.username, &credentials.domain);
                     lookup_account_sid_string(&winlogon_username, &winlogon_domain).ok()
                 })
                 .unwrap_or_default();
@@ -5585,6 +5635,14 @@ mod native_channel_tests {
         }
     }
 
+    fn fake_credentials() -> super::ConnectionCredentials {
+        super::ConnectionCredentials {
+            username: "test-user".to_owned(),
+            domain: String::new(),
+            password: "test-password".to_owned(),
+        }
+    }
+
     fn no_companion() -> ProviderControlBridge {
         ProviderControlBridge {
             pipe_name: None,
@@ -5844,6 +5902,38 @@ mod native_channel_tests {
         assert_eq!(results, [Ok("test-user".to_owned()), Ok("test-user".to_owned())]);
     }
 
+    // oracle: mutant Close leaves the password in the connection object, which TermService may keep alive.
+    #[test]
+    fn close_forgets_the_credentials() {
+        let inner = Arc::new(crate::ProtocolConnection::new(
+            1,
+            Arc::new(crate::SessionRegistry::default()),
+        ));
+        let connection: IWRdsProtocolConnection = ComProtocolConnection::new(
+            inner,
+            Arc::new(Mutex::new(None)),
+            no_companion(),
+            Some(fake_credentials()),
+        )
+        .into();
+        let mut before = super::WTS_USER_CREDENTIAL::default();
+        // SAFETY: The connection is live and the output is a writable structure.
+        let before = unsafe { connection.GetUserCredentials(&mut before) };
+
+        // SAFETY: As above.
+        unsafe { connection.Close() }.expect("close the connection");
+        let mut after = super::WTS_USER_CREDENTIAL::default();
+        // SAFETY: As above; the object outlives Close because this test holds a reference.
+        let after = unsafe { connection.GetUserCredentials(&mut after) };
+
+        assert!(before.is_ok(), "the connection holds credentials before Close");
+        assert_eq!(
+            after.map_err(|error| error.code()),
+            Err(E_NOTIMPL),
+            "the cache is empty after Close"
+        );
+    }
+
     // oracle: spec IWRdsProtocolListenerCallback::OnConnected, pCallback: closing a connection releases
     // its callback even when the native listener closes it before returning that callback.
     #[test]
@@ -5958,8 +6048,7 @@ mod native_channel_tests {
         ));
         let connection = ComProtocolConnection::new(inner, Arc::new(Mutex::new(None)), companion.bridge.clone(), None);
         if authenticated {
-            *connection.cached_credentials.lock() =
-                Some(("test-user".to_owned(), String::new(), "test-password".to_owned()));
+            *connection.cached_credentials.lock() = Some(fake_credentials());
         }
         (connection, companion)
     }
@@ -6627,8 +6716,7 @@ mod native_channel_tests {
             Arc::new(crate::SessionRegistry::default()),
         ));
         let connection = ComProtocolConnection::new(inner, Arc::new(Mutex::new(None)), companion.bridge, None);
-        *connection.cached_credentials.lock() =
-            Some(("test-user".to_owned(), String::new(), "test-password".to_owned()));
+        *connection.cached_credentials.lock() = Some(fake_credentials());
         let connection: IWRdsProtocolConnection = connection.into();
         let mut data = super::WTS_CLIENT_DATA::default();
         // SAFETY: The structure is a valid writable output buffer.
