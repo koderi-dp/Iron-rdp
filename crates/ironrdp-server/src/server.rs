@@ -298,6 +298,11 @@ pub struct ConnectionInfo {
     /// Those entry points are [`RdpServer::run_connection`], [`RdpServer::run_connection_with`], and
     /// [`RdpServer::run_connection_session`].
     pub peer_addr: Option<SocketAddr>,
+    /// The [`IncomingConnection::tag`] the source gave this connection, so an embedder can find its record of the
+    /// connection that logged on, also when several of its connections share a peer address.
+    /// 0 for a connection whose source gave none, including those of [`RdpServer::run`] and the direct-stream entry
+    /// points listed under [`Self::peer_addr`].
+    pub tag: u64,
 }
 
 impl ConnectionInfo {
@@ -332,6 +337,7 @@ impl ConnectionInfo {
             alternate_shell: String::new(),
             work_dir: String::new(),
             peer_addr: None,
+            tag: 0,
         }
     }
 }
@@ -1473,6 +1479,9 @@ pub struct RdpServer {
     /// Set on connection entry and cleared by [`Self::run_connection_with`] and
     /// [`Self::run_connection_session`]; see [`ConnectionInfo::peer_addr`].
     connection_peer_addr: Option<SocketAddr>,
+    /// Tag of the connection served by [`Self::serve_connection`], set and cleared with
+    /// [`Self::connection_peer_addr`]; see [`ConnectionInfo::tag`].
+    connection_tag: u64,
     /// Whether each connection runs auto-detect; see [`Self::enable_autodetect`].
     autodetect_enabled: bool,
     heartbeat: Option<HeartbeatConfig>,
@@ -2992,6 +3001,7 @@ impl RdpServer {
             error_close_timeout: ERROR_CLOSE_TIMEOUT,
             close_timeout: CLOSE_TIMEOUT,
             connection_peer_addr: None,
+            connection_tag: 0,
             autodetect_enabled: false,
             heartbeat: None,
             connection_handler: connection_handler.map(|h| Rc::new(RefCell::new(h))),
@@ -3871,8 +3881,9 @@ impl RdpServer {
     where
         S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
     {
-        // The stream has no address, and `serve_connection` leaves its connection address set.
+        // The stream has no address or tag, and `serve_connection` leaves its connection's set.
         self.connection_peer_addr = None;
+        self.connection_tag = 0;
         // Boxing keeps this future and `run_connection` below `clippy::large_futures`.
         // Callers therefore do not need to store a large future.
         let result = Box::pin(self.run_connection_inner(stream, tls)).await;
@@ -3926,6 +3937,7 @@ impl RdpServer {
             ));
         }
         self.connection_peer_addr = None;
+        self.connection_tag = 0;
         self.connection_local_addr = None;
         self.discard_stale_session_events().await;
         Box::pin(self.finalize_negotiated(pending.connection)).await
@@ -4306,6 +4318,10 @@ impl RdpServer {
     {
         let peer = connection.peer();
         self.connection_peer_addr = peer;
+        self.connection_tag = match &connection {
+            NextConnection::Incoming(incoming) => incoming.tag,
+            NextConnection::Authenticated(winner) => winner.tag,
+        };
         match &connection {
             NextConnection::Incoming(incoming) => self.connection_local_addr = incoming.local_addr,
             // The eviction event is queued on the server-global channel but
@@ -5889,6 +5905,7 @@ impl RdpServer {
                     alternate_shell: result.alternate_shell.clone(),
                     work_dir: result.work_dir.clone(),
                     peer_addr: self.connection_peer_addr,
+                    tag: self.connection_tag,
                 });
             });
         }

@@ -8194,6 +8194,8 @@ struct HookCounts {
     /// `on_connection_info`, and the peer of each `on_disconnected`, in call order.
     accept_peers: StdMutex<Vec<SocketAddr>>,
     info_peers: StdMutex<Vec<Option<SocketAddr>>>,
+    /// The `ConnectionInfo::tag` of each `on_connection_info`, in call order.
+    info_tags: StdMutex<Vec<u64>>,
     disconnected_peers: StdMutex<Vec<SocketAddr>>,
 }
 
@@ -8237,6 +8239,7 @@ impl server::ConnectionHandler for HookRecorder {
 
     fn on_connection_info(&mut self, info: &server::ConnectionInfo) {
         self.0.info_peers.lock().unwrap().push(info.peer_addr);
+        self.0.info_tags.lock().unwrap().push(info.tag);
         self.0.info.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -9004,6 +9007,11 @@ async fn connection_info_has_no_peer_for_run_connection_after_a_dropped_serve_co
         let info_peers = counts.info_peers.lock().unwrap().clone();
         assert!(info_peers[0].is_some(), "serve_connection gave the first client's peer");
         assert_eq!(info_peers[1], None);
+        assert_eq!(
+            *counts.info_tags.lock().unwrap(),
+            [1, 0],
+            "serve_connection gave the first client's tag, run_connection none"
+        );
 
         server_task.abort();
     }))
@@ -9245,6 +9253,62 @@ async fn serve_lets_an_authenticated_newcomer_take_over_connections_without_a_pe
         });
 
         let second = connect_hybrid_takeover(server_addr).await;
+
+        drop(second);
+        server_task.abort();
+    }))
+    .await;
+}
+
+/// A [`ListenerSource`] that reports the same peer address for every connection, as connections that an embedder
+/// carries over one transport from one client machine have.
+struct SamePeerSource(ListenerSource);
+
+#[async_trait::async_trait]
+impl server::ConnectionSource for SamePeerSource {
+    type Stream = TcpStream;
+
+    async fn accept(&mut self) -> std::io::Result<Option<server::IncomingConnection<TcpStream>>> {
+        let mut incoming = self.0.accept().await?;
+        if let Some(incoming) = incoming.as_mut() {
+            incoming.peer = Some(SocketAddr::from((Ipv4Addr::new(192, 0, 2, 7), 50000)));
+        }
+        Ok(incoming)
+    }
+}
+
+/// `ConnectionInfo::tag` is the tag the source gave the connection that logged on, so an embedder can tell its
+/// connections apart when their peer addresses match: the first client's, then that of the client that took the
+/// session over under `Preempt`.
+#[tokio::test]
+async fn the_tag_of_the_connection_that_logged_on_is_reported() {
+    let counts = Arc::new(HookCounts::default());
+    let (mut server, _display_tx) = hybrid_server_with(Some(Box::new(HookRecorder(Arc::clone(&counts)))));
+    let (source, server_addr) = listener_source(true).await;
+    let mut source = SamePeerSource(source);
+
+    let local = tokio::task::LocalSet::new();
+    Box::pin(local.run_until(async move {
+        let server_task = tokio::task::spawn_local(async move {
+            let _ = server.serve(&mut source).await;
+        });
+
+        let second = connect_hybrid_takeover(server_addr).await;
+        assert_eq!(
+            counts.wait_until(|(_, info, _)| 2 <= info).await.1,
+            2,
+            "both clients logged on"
+        );
+        assert_eq!(
+            *counts.info_peers.lock().unwrap(),
+            [Some(SocketAddr::from((Ipv4Addr::new(192, 0, 2, 7), 50000))); 2],
+            "both connections come from the same peer address"
+        );
+        assert_eq!(
+            *counts.info_tags.lock().unwrap(),
+            [1, 2],
+            "each logon reports the tag of its own connection"
+        );
 
         drop(second);
         server_task.abort();
