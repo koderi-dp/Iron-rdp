@@ -17,9 +17,48 @@ type PFN_IDD_CX = unsafe extern "system" fn();
 // program built with MSVC against it (with UMDF 2.33's `wdf.h`), for x64 and ARM64.
 const IDD_FUNCTION_TABLE_NUM_ENTRIES: usize = 25;
 
+/// `IDD_ALWAYS_AVAILABLE_FUNCTION_COUNT` from `IddCxFuncEnum.h`: the functions every framework that
+/// can load this driver provides. Later slots exist only on a framework that has them.
+const IDD_ALWAYS_AVAILABLE_FUNCTION_COUNT: usize = 23;
+
+const E_NOTIMPL: HRESULT = HRESULT(-2147467263); // 0x80004001
+
 unsafe extern "C" {
     static mut IddDriverGlobals: *mut IDD_DRIVER_GLOBALS;
-    static mut IddFunctions: [PFN_IDD_CX; IDD_FUNCTION_TABLE_NUM_ENTRIES];
+    // `iddcxstub.lib` keeps this table in zero-initialized data; the framework fills only the slots it
+    // has, so a slot can be null.
+    static mut IddFunctions: [Option<PFN_IDD_CX>; IDD_FUNCTION_TABLE_NUM_ENTRIES];
+    /// `BOOLEAN`: the driver was built for a newer IddCx than the framework it runs on.
+    static IddClientVersionHigherThanFramework: u8;
+    /// Valid only when `IddClientVersionHigherThanFramework` is set: the number of usable functions.
+    static IddFunctionCount: u32;
+}
+
+/// Returns the IddCx function in `index`, or `None` where the framework does not provide one.
+///
+/// Mirrors `IDD_IS_FUNCTION_AVAILABLE` from `IddCxFuncEnum.h`, and also refuses an empty slot.
+///
+/// # Safety
+///
+/// IddCx must have bound the function table (it does so before it calls `DriverEntry`).
+unsafe fn iddcx_function(index: usize) -> Option<PFN_IDD_CX> {
+    if IDD_FUNCTION_TABLE_NUM_ENTRIES <= index {
+        return None;
+    }
+    if IDD_ALWAYS_AVAILABLE_FUNCTION_COUNT <= index {
+        // SAFETY: The stub library's globals are written once while binding, before any driver code runs.
+        let newer_than_framework = unsafe { IddClientVersionHigherThanFramework } != 0;
+        // SAFETY: As above.
+        let function_count = unsafe { IddFunctionCount };
+        if newer_than_framework && usize::try_from(function_count).map_or(true, |count| count <= index) {
+            return None;
+        }
+    }
+    let table = core::ptr::addr_of!(IddFunctions).cast::<Option<PFN_IDD_CX>>();
+    // SAFETY: `index` is inside the table checked above.
+    let slot = unsafe { table.add(index) };
+    // SAFETY: The slot is inside the table, and the table is not written after binding.
+    unsafe { slot.read() }
 }
 
 const IDDCX_SWAPCHAIN_SET_DEVICE_TABLE_INDEX: usize = 10;
@@ -223,8 +262,10 @@ const _: () = {
 pub(crate) unsafe fn swapchain_set_device(swapchain: IDDCX_SWAPCHAIN, dxgi_device: *mut c_void) -> HRESULT {
     let in_args = IDARG_IN_SWAPCHAINSETDEVICE { pDevice: dxgi_device };
 
-    // SAFETY: read from a mutable static.
-    let raw = unsafe { IddFunctions[IDDCX_SWAPCHAIN_SET_DEVICE_TABLE_INDEX] };
+    // SAFETY: IddCx binds its function table before it calls into the driver.
+    let Some(raw) = (unsafe { iddcx_function(IDDCX_SWAPCHAIN_SET_DEVICE_TABLE_INDEX) }) else {
+        return E_NOTIMPL;
+    };
     // SAFETY: function pointer table uses a generic PFN type; we cast to the typed signature.
     let func: PFN_IDDCX_SWAPCHAIN_SET_DEVICE =
         unsafe { core::mem::transmute::<PFN_IDD_CX, PFN_IDDCX_SWAPCHAIN_SET_DEVICE>(raw) };
@@ -244,8 +285,10 @@ pub(crate) unsafe fn swapchain_release_and_acquire_buffer(
     };
     out_args.MetaData.Size = meta_size;
 
-    // SAFETY: read from a mutable static.
-    let raw = unsafe { IddFunctions[IDDCX_SWAPCHAIN_RELEASE_AND_ACQUIRE_BUFFER_TABLE_INDEX] };
+    // SAFETY: IddCx binds its function table before it calls into the driver.
+    let Some(raw) = (unsafe { iddcx_function(IDDCX_SWAPCHAIN_RELEASE_AND_ACQUIRE_BUFFER_TABLE_INDEX) }) else {
+        return E_NOTIMPL;
+    };
     // SAFETY: function pointer table uses a generic PFN type; we cast to the typed signature.
     let func: PFN_IDDCX_SWAPCHAIN_RELEASE_AND_ACQUIRE_BUFFER =
         unsafe { core::mem::transmute::<PFN_IDD_CX, PFN_IDDCX_SWAPCHAIN_RELEASE_AND_ACQUIRE_BUFFER>(raw) };
@@ -256,8 +299,10 @@ pub(crate) unsafe fn swapchain_release_and_acquire_buffer(
 }
 
 pub(crate) unsafe fn swapchain_finished_processing_frame(swapchain: IDDCX_SWAPCHAIN) -> HRESULT {
-    // SAFETY: read from a mutable static.
-    let raw = unsafe { IddFunctions[IDDCX_SWAPCHAIN_FINISHED_PROCESSING_FRAME_TABLE_INDEX] };
+    // SAFETY: IddCx binds its function table before it calls into the driver.
+    let Some(raw) = (unsafe { iddcx_function(IDDCX_SWAPCHAIN_FINISHED_PROCESSING_FRAME_TABLE_INDEX) }) else {
+        return E_NOTIMPL;
+    };
     // SAFETY: function pointer table uses a generic PFN type; we cast to the typed signature.
     let func: PFN_IDDCX_SWAPCHAIN_FINISHED_PROCESSING_FRAME =
         unsafe { core::mem::transmute::<PFN_IDD_CX, PFN_IDDCX_SWAPCHAIN_FINISHED_PROCESSING_FRAME>(raw) };
@@ -272,8 +317,10 @@ pub(crate) unsafe fn monitor_create(
     in_args: *const IDARG_IN_MONITORCREATE,
     out_args: *mut IDARG_OUT_MONITORCREATE,
 ) -> NTSTATUS {
-    // SAFETY: read from a mutable static.
-    let raw = unsafe { IddFunctions[IDDCX_MONITOR_CREATE_TABLE_INDEX] };
+    // SAFETY: IddCx binds its function table before it calls into the driver.
+    let Some(raw) = (unsafe { iddcx_function(IDDCX_MONITOR_CREATE_TABLE_INDEX) }) else {
+        return crate::STATUS_NOT_SUPPORTED;
+    };
     // SAFETY: function pointer table uses a generic PFN type; we cast to the typed signature.
     let func: PFN_IDDCX_MONITOR_CREATE = unsafe { core::mem::transmute::<PFN_IDD_CX, PFN_IDDCX_MONITOR_CREATE>(raw) };
     // SAFETY: read from a mutable static.
@@ -283,8 +330,10 @@ pub(crate) unsafe fn monitor_create(
 }
 
 pub(crate) unsafe fn monitor_arrival(monitor: IDDCX_MONITOR, out_args: *mut IDARG_OUT_MONITORARRIVAL) -> NTSTATUS {
-    // SAFETY: read from a mutable static.
-    let raw = unsafe { IddFunctions[IDDCX_MONITOR_ARRIVAL_TABLE_INDEX] };
+    // SAFETY: IddCx binds its function table before it calls into the driver.
+    let Some(raw) = (unsafe { iddcx_function(IDDCX_MONITOR_ARRIVAL_TABLE_INDEX) }) else {
+        return crate::STATUS_NOT_SUPPORTED;
+    };
     // SAFETY: function pointer table uses a generic PFN type; we cast to the typed signature.
     let func: PFN_IDDCX_MONITOR_ARRIVAL = unsafe { core::mem::transmute::<PFN_IDD_CX, PFN_IDDCX_MONITOR_ARRIVAL>(raw) };
     // SAFETY: read from a mutable static.
@@ -294,8 +343,10 @@ pub(crate) unsafe fn monitor_arrival(monitor: IDDCX_MONITOR, out_args: *mut IDAR
 }
 
 pub(crate) unsafe fn monitor_departure(monitor: IDDCX_MONITOR) -> NTSTATUS {
-    // SAFETY: read from a mutable static.
-    let raw = unsafe { IddFunctions[IDDCX_MONITOR_DEPARTURE_TABLE_INDEX] };
+    // SAFETY: IddCx binds its function table before it calls into the driver.
+    let Some(raw) = (unsafe { iddcx_function(IDDCX_MONITOR_DEPARTURE_TABLE_INDEX) }) else {
+        return crate::STATUS_NOT_SUPPORTED;
+    };
     // SAFETY: function pointer table uses a generic PFN type; we cast to the typed signature.
     let func: PFN_IDDCX_MONITOR_DEPARTURE =
         unsafe { core::mem::transmute::<PFN_IDD_CX, PFN_IDDCX_MONITOR_DEPARTURE>(raw) };
@@ -315,8 +366,10 @@ pub(crate) unsafe fn monitor_update_modes(
         TargetModeCount: u32::try_from(modes.len()).expect("target mode count fits in u32"),
         pTargetModes: modes.as_mut_ptr(),
     };
-    // SAFETY: IddCx initializes this immutable function table before invoking driver callbacks.
-    let raw = unsafe { IddFunctions[IDDCX_MONITOR_UPDATE_MODES_TABLE_INDEX] };
+    // SAFETY: IddCx binds its function table before it calls into the driver.
+    let Some(raw) = (unsafe { iddcx_function(IDDCX_MONITOR_UPDATE_MODES_TABLE_INDEX) }) else {
+        return crate::STATUS_NOT_SUPPORTED;
+    };
     // SAFETY: entry 6 has this signature in the bound IddCx 1.4 interface.
     let func = unsafe { core::mem::transmute::<PFN_IDD_CX, PFN_IDDCX_MONITOR_UPDATE_MODES>(raw) };
     // SAFETY: IddCx initializes the globals before invoking driver callbacks.
@@ -326,8 +379,10 @@ pub(crate) unsafe fn monitor_update_modes(
 }
 
 pub(crate) unsafe fn get_version(out_args: &mut IDARG_OUT_GETVERSION) -> NTSTATUS {
-    // SAFETY: read from a mutable static.
-    let raw = unsafe { IddFunctions[IDDCX_GET_VERSION_TABLE_INDEX] };
+    // SAFETY: IddCx binds its function table before it calls into the driver.
+    let Some(raw) = (unsafe { iddcx_function(IDDCX_GET_VERSION_TABLE_INDEX) }) else {
+        return crate::STATUS_NOT_SUPPORTED;
+    };
     // SAFETY: function pointer table uses a generic PFN type; we cast to the typed signature.
     let func: PFN_IDDCX_GET_VERSION = unsafe { core::mem::transmute::<PFN_IDD_CX, PFN_IDDCX_GET_VERSION>(raw) };
     // SAFETY: read from a mutable static.
@@ -340,8 +395,10 @@ pub(crate) unsafe fn adapter_display_config_update(
     adapter: IDDCX_ADAPTER,
     in_args: *const IDARG_IN_ADAPTERDISPLAYCONFIGUPDATE,
 ) -> NTSTATUS {
-    // SAFETY: IddCx initializes its function table before invoking driver callbacks.
-    let raw = unsafe { IddFunctions[IDDCX_ADAPTER_DISPLAY_CONFIG_UPDATE_TABLE_INDEX] };
+    // SAFETY: IddCx binds its function table before it calls into the driver.
+    let Some(raw) = (unsafe { iddcx_function(IDDCX_ADAPTER_DISPLAY_CONFIG_UPDATE_TABLE_INDEX) }) else {
+        return crate::STATUS_NOT_SUPPORTED;
+    };
     // SAFETY: The table slot has this ABI in the IddCx 1.4 headers.
     let func: PFN_IDDCX_ADAPTER_DISPLAY_CONFIG_UPDATE =
         unsafe { core::mem::transmute::<PFN_IDD_CX, PFN_IDDCX_ADAPTER_DISPLAY_CONFIG_UPDATE>(raw) };
@@ -668,8 +725,10 @@ pub(crate) unsafe fn device_init_config(
     device_init: *mut WDFDEVICE_INIT,
     config: *const IDD_CX_CLIENT_CONFIG,
 ) -> NTSTATUS {
-    // SAFETY: read from mutable static populated by the IddCx framework.
-    let raw = unsafe { IddFunctions[IDDCX_DEVICE_INIT_CONFIG_TABLE_INDEX] };
+    // SAFETY: IddCx binds its function table before it calls into the driver.
+    let Some(raw) = (unsafe { iddcx_function(IDDCX_DEVICE_INIT_CONFIG_TABLE_INDEX) }) else {
+        return crate::STATUS_NOT_SUPPORTED;
+    };
     // SAFETY: table entry is a valid PFN_IDDCX_DEVICE_INIT_CONFIG.
     let func: PFN_IDDCX_DEVICE_INIT_CONFIG =
         unsafe { core::mem::transmute::<PFN_IDD_CX, PFN_IDDCX_DEVICE_INIT_CONFIG>(raw) };
@@ -686,8 +745,10 @@ pub(crate) unsafe fn device_init_config(
 /// # Safety
 /// `device` must be a valid `WDFDEVICE` returned by `WdfDeviceCreate`.
 pub(crate) unsafe fn device_initialize(device: WDFDEVICE) -> NTSTATUS {
-    // SAFETY: read from mutable static populated by the IddCx framework.
-    let raw = unsafe { IddFunctions[IDDCX_DEVICE_INITIALIZE_TABLE_INDEX] };
+    // SAFETY: IddCx binds its function table before it calls into the driver.
+    let Some(raw) = (unsafe { iddcx_function(IDDCX_DEVICE_INITIALIZE_TABLE_INDEX) }) else {
+        return crate::STATUS_NOT_SUPPORTED;
+    };
     // SAFETY: table entry is a valid PFN_IDDCX_DEVICE_INITIALIZE.
     let func: PFN_IDDCX_DEVICE_INITIALIZE =
         unsafe { core::mem::transmute::<PFN_IDD_CX, PFN_IDDCX_DEVICE_INITIALIZE>(raw) };
@@ -707,8 +768,10 @@ pub(crate) unsafe fn adapter_init_async(
     in_args: *const IDARG_IN_ADAPTER_INIT,
     out_args: *mut IDARG_OUT_ADAPTER_INIT,
 ) -> NTSTATUS {
-    // SAFETY: read from mutable static populated by the IddCx framework.
-    let raw = unsafe { IddFunctions[IDDCX_ADAPTER_INIT_ASYNC_TABLE_INDEX] };
+    // SAFETY: IddCx binds its function table before it calls into the driver.
+    let Some(raw) = (unsafe { iddcx_function(IDDCX_ADAPTER_INIT_ASYNC_TABLE_INDEX) }) else {
+        return crate::STATUS_NOT_SUPPORTED;
+    };
     // SAFETY: table entry is a valid PFN_IDDCX_ADAPTER_INIT_ASYNC.
     let func: PFN_IDDCX_ADAPTER_INIT_ASYNC =
         unsafe { core::mem::transmute::<PFN_IDD_CX, PFN_IDDCX_ADAPTER_INIT_ASYNC>(raw) };

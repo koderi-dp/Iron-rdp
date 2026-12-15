@@ -45,6 +45,12 @@ pub(crate) static mut IddDriverGlobals: *mut IDD_DRIVER_GLOBALS = ptr::null_mut(
 #[unsafe(no_mangle)]
 pub(crate) static mut IddFunctions: [Dispatch; 25] = [stub_dispatch; 25];
 
+#[unsafe(no_mangle)]
+pub(crate) static mut IddClientVersionHigherThanFramework: u8 = 0;
+
+#[unsafe(no_mangle)]
+pub(crate) static mut IddFunctionCount: u32 = 25;
+
 static FRAMEWORK_LOCK: Mutex<()> = Mutex::new(());
 static LINK_STATUS: AtomicI32 = AtomicI32::new(0);
 static LINK_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -281,6 +287,88 @@ fn unrelated_alias_errors_still_abort_device_startup() {
     let (status, initialized) = run_device_add(i32::from_ne_bytes(0xC000_0022u32.to_ne_bytes()), 0);
     assert!(status < 0);
     assert!(!initialized);
+}
+
+static COUNTED_DISPLAY_UPDATES: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "system" fn counted_display_update(
+    _globals: *mut IDD_DRIVER_GLOBALS,
+    _adapter: *mut c_void,
+    _input: *const IDARG_IN_ADAPTERDISPLAYCONFIGUPDATE,
+) -> NTSTATUS {
+    COUNTED_DISPLAY_UPDATES.fetch_add(1, Ordering::SeqCst);
+    0
+}
+
+/// Calls `IddCxAdapterDisplayConfigUpdate` (slot 24) with the given slot content and the
+/// framework's availability globals, then restores them.
+fn display_update_with(slot: *const (), newer_than_framework: u8, function_count: u32) -> (NTSTATUS, usize) {
+    let _lock = FRAMEWORK_LOCK.lock().expect("framework fixture lock");
+    COUNTED_DISPLAY_UPDATES.store(0, Ordering::SeqCst);
+    let mut path = crate::iddcx::IDDCX_DISPLAYCONFIGPATH {
+        Size: crate::abi_size_u32::<crate::iddcx::IDDCX_DISPLAYCONFIGPATH>(),
+        MonitorObject: ptr::dangling_mut::<c_void>(),
+        Position: windows::Win32::Foundation::POINT { x: 0, y: 0 },
+        Resolution: windows::Win32::Devices::Display::DISPLAYCONFIG_2DREGION { cx: 1024, cy: 768 },
+        Rotation: windows::Win32::Devices::Display::DISPLAYCONFIG_ROTATION_IDENTITY,
+        RefreshRate: windows::Win32::Devices::Display::DISPLAYCONFIG_RATIONAL {
+            Numerator: 60,
+            Denominator: 1,
+        },
+        VSyncFreqDivider: 1,
+        MonitorScaleFactor: 100,
+        PhysicalWidthOverride: 0,
+        PhysicalHeightOverride: 0,
+    };
+    let args = IDARG_IN_ADAPTERDISPLAYCONFIGUPDATE {
+        PathCount: 1,
+        pPaths: &mut path,
+    };
+    // SAFETY: The lock serializes every use of the fixture's framework globals, the slot holds null or a
+    // function with the slot's ABI, and the globals are restored before the lock is released.
+    let status = unsafe {
+        let iddcx = ptr::addr_of_mut!(IddFunctions).cast::<*const ()>();
+        let previous_slot = iddcx.add(24).read();
+        let previous_newer = IddClientVersionHigherThanFramework;
+        let previous_count = IddFunctionCount;
+        iddcx.add(24).write(slot);
+        IddClientVersionHigherThanFramework = newer_than_framework;
+        IddFunctionCount = function_count;
+
+        let status = crate::iddcx::adapter_display_config_update(ptr::dangling_mut::<c_void>(), &args);
+
+        iddcx.add(24).write(previous_slot);
+        IddClientVersionHigherThanFramework = previous_newer;
+        IddFunctionCount = previous_count;
+        status
+    };
+    (status, COUNTED_DISPLAY_UPDATES.load(Ordering::SeqCst))
+}
+
+#[test]
+fn a_function_the_framework_does_not_provide_is_not_called() {
+    // oracle: spec IddCxFuncEnum.h (IddCx 1.4) §IDD_IS_FUNCTION_AVAILABLE: an index at or above
+    // IDD_ALWAYS_AVAILABLE_FUNCTION_COUNT (23) is usable only below IddFunctionCount when the
+    // driver's IddCx version is newer than the framework's.
+    let (status, calls) = display_update_with(counted_display_update as *const (), 1, 23);
+    assert_eq!(status, crate::STATUS_NOT_SUPPORTED);
+    assert_eq!(calls, 0, "the unbound table slot was called");
+}
+
+#[test]
+fn a_function_the_framework_provides_is_called() {
+    // oracle: mutant refusing every function at or above the always-available count.
+    let (status, calls) = display_update_with(counted_display_update as *const (), 1, 25);
+    assert_eq!(status, 0);
+    assert_eq!(calls, 1);
+}
+
+#[test]
+fn an_empty_function_table_slot_is_not_called() {
+    // oracle: llvm-nm lists IddFunctions in iddcxstub.lib (IddCx 1.4) as zero-initialized data (B).
+    let (status, calls) = display_update_with(ptr::null(), 0, 25);
+    assert_eq!(status, crate::STATUS_NOT_SUPPORTED);
+    assert_eq!(calls, 0);
 }
 
 fn run_device_add(link_status: NTSTATUS, session_query_status: NTSTATUS) -> (NTSTATUS, bool) {
