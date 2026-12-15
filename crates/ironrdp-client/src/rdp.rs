@@ -3713,7 +3713,7 @@ async fn connect_tcp(dest: &str, attempt_timeout: Option<Duration>) -> io::Resul
     Err(last_error.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{dest} resolved to no address"))))
 }
 
-/// Direct TCP → TLS connection (no gateway).
+/// Direct TCP → TLS connection (no gateway), or the same over the stream the stream connector supplies.
 async fn connect_direct(
     config: &Config,
     input_sender: &RdpInputSender,
@@ -3722,38 +3722,11 @@ async fn connect_direct(
     rdpdr_factory: RdpdrFactoryRef<'_>,
     auto_reconnect_cookie: Option<&ServerAutoReconnect>,
 ) -> ConnectorResult<ConnectOutput> {
-    let stream = tcp_connect_destination(config).await?;
+    let stream = open_direct_stream(config).await?;
     #[cfg(feature = "vmconnect")]
     let pcb_deadline = tokio::time::Instant::now() + ironrdp_vmconnect::PCB_TRANSMIT_DEADLINE;
-    let client_addr = stream
-        .local_addr()
-        .map_err(|e| ironrdp_connector::custom_err!("get socket local address", e))?;
-    let framed = ironrdp_tokio::TokioFramed::new(stream);
-    #[cfg(feature = "udp")]
-    let enable_udp = config.udp_transport_enabled && !config.connector.enable_standard_rdp_security && {
-        #[cfg(feature = "vmconnect")]
-        {
-            config.vm_id().is_none()
-        }
-        #[cfg(not(feature = "vmconnect"))]
-        {
-            true
-        }
-    };
-    #[cfg(not(feature = "udp"))]
-    let enable_udp = false;
-    #[cfg(feature = "udp")]
-    let udp_peer = if enable_udp {
-        Some(
-            framed
-                .get_inner()
-                .0
-                .peer_addr()
-                .map_err(|e| ironrdp_connector::custom_err!("get socket peer address", e))?,
-        )
-    } else {
-        None
-    };
+    let (client_addr, udp_peer) = stream.addresses(config)?;
+    let enable_udp = udp_peer.is_some();
 
     let connector = build_connector(
         config,
@@ -3766,19 +3739,107 @@ async fn connect_direct(
         enable_udp,
         auto_reconnect_cookie,
     )?;
-    #[cfg(feature = "vmconnect")]
-    if config.vm_id().is_some() {
-        return Box::pin(vmconnect_handshake_and_finalize(
-            framed,
-            connector,
-            config,
-            pcb_deadline,
-        ))
-        .await;
+    match stream {
+        DirectStream::Tcp(stream) => {
+            let framed = ironrdp_tokio::TokioFramed::new(stream);
+            #[cfg(feature = "vmconnect")]
+            if config.vm_id().is_some() {
+                return Box::pin(vmconnect_handshake_and_finalize(
+                    framed,
+                    connector,
+                    config,
+                    pcb_deadline,
+                ))
+                .await;
+            }
+            Box::pin(security_upgrade_and_finalize(framed, connector, config, udp_peer)).await
+        }
+        DirectStream::Supplied(supplied) => {
+            let framed = ironrdp_tokio::TokioFramed::new(supplied.stream);
+            Box::pin(security_upgrade_and_finalize(framed, connector, config, udp_peer)).await
+        }
     }
-    #[cfg(not(feature = "udp"))]
-    let udp_peer = None;
-    Box::pin(security_upgrade_and_finalize(framed, connector, config, udp_peer)).await
+}
+
+/// The stream a direct connection runs on.
+enum DirectStream {
+    Tcp(TcpStream),
+    /// The stream connector's; see [`crate::config::ConfigBuilder::with_stream_connector`].
+    Supplied(crate::config::SuppliedStream),
+}
+
+impl DirectStream {
+    /// The client address the connection reports, and the server address of the RDP UDP transport when the
+    /// connection offers it.
+    fn addresses(
+        &self,
+        #[cfg_attr(
+            not(feature = "udp"),
+            expect(
+                unused_variables,
+                reason = "the configuration decides only whether to offer UDP, which needs UDP support compiled in"
+            )
+        )]
+        config: &Config,
+    ) -> ConnectorResult<(SocketAddr, Option<SocketAddr>)> {
+        let stream = match self {
+            Self::Tcp(stream) => stream,
+            // A supplied stream has no server address to send datagrams to.
+            Self::Supplied(supplied) => return Ok((supplied.local_addr, None)),
+        };
+        let client_addr = stream
+            .local_addr()
+            .map_err(|e| ironrdp_connector::custom_err!("get socket local address", e))?;
+        #[cfg(feature = "udp")]
+        let enable_udp = config.udp_transport_enabled && !config.connector.enable_standard_rdp_security && {
+            #[cfg(feature = "vmconnect")]
+            {
+                config.vm_id().is_none()
+            }
+            #[cfg(not(feature = "vmconnect"))]
+            {
+                true
+            }
+        };
+        #[cfg(feature = "udp")]
+        let udp_peer = if enable_udp {
+            Some(
+                stream
+                    .peer_addr()
+                    .map_err(|e| ironrdp_connector::custom_err!("get socket peer address", e))?,
+            )
+        } else {
+            None
+        };
+        #[cfg(not(feature = "udp"))]
+        let udp_peer = None;
+        Ok((client_addr, udp_peer))
+    }
+}
+
+/// Opens the stream of a direct transport: the one the stream connector supplies, else a TCP connection.
+///
+/// Only a [`Transport::Direct`] connection that is not to a virtual machine asks the stream connector; the direct
+/// attempt of a gateway transport and a VM connection connect by TCP.
+async fn open_direct_stream(config: &Config) -> ConnectorResult<DirectStream> {
+    #[cfg(feature = "vmconnect")]
+    let to_a_vm = config.vm_id().is_some();
+    #[cfg(not(feature = "vmconnect"))]
+    let to_a_vm = false;
+    let connector = config
+        .stream_connector
+        .as_ref()
+        .filter(|_| matches!(config.transport, Transport::Direct) && !to_a_vm);
+    if let Some(connector) = connector {
+        let supplied = connector(&config.destination)
+            .await
+            .map_err(|e| ironrdp_connector::custom_err!("stream connector", e))?;
+        if let Some(supplied) = supplied {
+            debug!(destination = %config.destination, "Connecting over a supplied stream");
+            return Ok(DirectStream::Supplied(supplied));
+        }
+    }
+    tcp_connect_destination(config).await.map(DirectStream::Tcp)
 }
 
 /// Opens the TCP connection of a direct transport.
@@ -8005,6 +8066,178 @@ mod tests {
                 .await
                 .expect_err("a hook error fails the attempt");
             assert!(error.to_string().contains("TCP stream hook"), "{error}");
+        });
+    }
+
+    /// The client address a [`counting_stream_connector`] reports for the streams it supplies.
+    const SUPPLIED_LOCAL_ADDR: SocketAddr = SocketAddr::new(core::net::IpAddr::V4(core::net::Ipv4Addr::LOCALHOST), 1);
+
+    /// A stream connector that records the destination of every call and supplies one end of an in-memory stream
+    /// when `supply` holds, or declines.
+    fn counting_stream_connector(supply: bool) -> (crate::config::StreamConnector, Arc<std::sync::Mutex<Vec<String>>>) {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = Arc::clone(&asked);
+        let connector: crate::config::StreamConnector = Arc::new(move |destination| {
+            record.lock().expect("connector record").push(destination.to_string());
+            Box::pin(async move {
+                Ok(supply.then(|| {
+                    let (client, _server) = tokio::io::duplex(64);
+                    crate::config::SuppliedStream::new(client, SUPPLIED_LOCAL_ADDR)
+                }))
+            })
+        });
+        (connector, asked)
+    }
+
+    /// A TCP stream hook that counts its calls.
+    fn counting_tcp_stream_hook() -> (crate::config::TcpStreamHook, Arc<core::sync::atomic::AtomicUsize>) {
+        let calls = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let hook: crate::config::TcpStreamHook = Arc::new(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        (hook, calls)
+    }
+
+    /// A test configuration builder aimed at `address`.
+    fn builder_for(address: SocketAddr) -> crate::config::ConfigBuilder {
+        test_config_builder().with_destination(crate::config::Destination::from_parts(
+            address.ip().to_string(),
+            address.port(),
+        ))
+    }
+
+    /// Runs `test` with a listening loopback address.
+    fn with_listening_destination<F, Fut>(test: F)
+    where
+        F: FnOnce(SocketAddr) -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind a loopback listener");
+            test(listener.local_addr().expect("listener address")).await;
+        });
+    }
+
+    #[test]
+    fn none_from_the_connector_connects_by_tcp() {
+        with_listening_destination(async |address| {
+            let (connector, asked) = counting_stream_connector(false);
+            let (hook, hooked) = counting_tcp_stream_hook();
+            let config = builder_for(address)
+                .with_stream_connector(connector)
+                .with_tcp_stream_hook(hook)
+                .build()
+                .expect("valid configuration");
+
+            let stream = open_direct_stream(&config).await.expect("connect by TCP");
+            let DirectStream::Tcp(stream) = stream else {
+                panic!("a declining connector must leave the connection to TCP");
+            };
+            assert_eq!(stream.peer_addr().expect("peer address"), address);
+            assert_eq!(*asked.lock().expect("connector record"), [address.to_string()]);
+            assert_eq!(
+                hooked.load(Ordering::SeqCst),
+                1,
+                "the TCP stream hook sees the TCP stream"
+            );
+        });
+    }
+
+    #[test]
+    fn the_tcp_hook_is_not_called_for_a_supplied_stream() {
+        with_listening_destination(async |address| {
+            let (connector, asked) = counting_stream_connector(true);
+            let (hook, hooked) = counting_tcp_stream_hook();
+            let config = builder_for(address)
+                .with_stream_connector(connector)
+                .with_tcp_stream_hook(hook)
+                .build()
+                .expect("valid configuration");
+
+            let stream = open_direct_stream(&config)
+                .await
+                .expect("connect over the supplied stream");
+            assert!(
+                matches!(stream, DirectStream::Supplied(_)),
+                "the connection runs on the supplied stream"
+            );
+            assert_eq!(*asked.lock().expect("connector record"), [address.to_string()]);
+            assert_eq!(hooked.load(Ordering::SeqCst), 0, "no TCP stream, so no hook call");
+        });
+    }
+
+    #[test]
+    fn no_udp_is_offered_on_a_supplied_stream() {
+        with_listening_destination(async |address| {
+            let builder = || {
+                let builder = builder_for(address);
+                #[cfg(feature = "udp")]
+                let builder = builder.with_udp_transport(true);
+                builder
+            };
+            let (connector, _) = counting_stream_connector(true);
+            let config = builder()
+                .with_stream_connector(connector)
+                .build()
+                .expect("valid configuration");
+
+            let stream = open_direct_stream(&config)
+                .await
+                .expect("connect over the supplied stream");
+            let (client_addr, udp_peer) = stream.addresses(&config).expect("addresses of the supplied stream");
+            assert_eq!(
+                client_addr, SUPPLIED_LOCAL_ADDR,
+                "the client reports the supplied address"
+            );
+            assert_eq!(udp_peer, None, "no RDP UDP transport on a supplied stream");
+
+            // The same configuration does offer UDP on a TCP connection.
+            #[cfg(feature = "udp")]
+            {
+                let (connector, _) = counting_stream_connector(false);
+                let config = builder()
+                    .with_stream_connector(connector)
+                    .build()
+                    .expect("valid configuration");
+                let stream = open_direct_stream(&config).await.expect("connect by TCP");
+                let (_, udp_peer) = stream.addresses(&config).expect("addresses of the TCP stream");
+                assert_eq!(udp_peer, Some(address));
+            }
+        });
+    }
+
+    #[test]
+    fn the_connector_is_asked_for_the_redirection_target() {
+        with_listening_destination(async |address| {
+            let (connector, asked) = counting_stream_connector(true);
+            let mut config = builder_for(address)
+                .with_stream_connector(connector)
+                .build()
+                .expect("valid configuration");
+            let redirection = ServerRedirectionPdu {
+                target_fqdn: Some("target.example".to_owned()),
+                target_net_address: Some("192.0.2.9".to_owned()),
+                ..Default::default()
+            };
+            crate::redirection::apply_server_redirection(&mut config, &redirection).expect("follow the redirection");
+
+            let stream = open_direct_stream(&config)
+                .await
+                .expect("connect to the target over the supplied stream");
+            assert!(matches!(stream, DirectStream::Supplied(_)));
+            assert_eq!(
+                *asked.lock().expect("connector record"),
+                [format!("target.example:{}", address.port())],
+                "the connector is asked for the target, by the name TLS checks"
+            );
         });
     }
 

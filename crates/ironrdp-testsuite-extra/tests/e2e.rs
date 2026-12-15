@@ -9585,6 +9585,180 @@ async fn client_requested_shutdown_does_not_auto_reconnect() {
     );
 }
 
+/// The destination of the clients that connect over a supplied stream: nothing listens there, so a client that
+/// connected by TCP would fail.
+const SUPPLIED_STREAM_DESTINATION: &str = "127.0.0.1:9";
+
+/// The client address the clients that connect over a supplied stream report.
+const SUPPLIED_STREAM_CLIENT_ADDR: SocketAddr = SocketAddr::new(core::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
+
+/// A stream connector that supplies one end of an in-memory stream for every connection it is asked for, and hands
+/// the other end to the returned receiver; with the destination of each call.
+fn in_memory_stream_connector() -> (
+    ironrdp_client::config::StreamConnector,
+    UnboundedReceiver<tokio::io::DuplexStream>,
+    Arc<StdMutex<Vec<String>>>,
+) {
+    let (streams_tx, streams_rx) = mpsc::unbounded_channel();
+    let asked = Arc::new(StdMutex::new(Vec::new()));
+    let record = Arc::clone(&asked);
+    let connector: ironrdp_client::config::StreamConnector = Arc::new(move |destination| {
+        record.lock().unwrap().push(destination.to_string());
+        let (client, server) = tokio::io::duplex(1024 * 1024);
+        let sent = streams_tx.send(server);
+        Box::pin(async move {
+            sent.map_err(|_| std::io::Error::other("the test server is gone"))?;
+            Ok(Some(ironrdp_client::config::SuppliedStream::new(
+                client,
+                SUPPLIED_STREAM_CLIENT_ADDR,
+            )))
+        })
+    });
+    (connector, streams_rx, asked)
+}
+
+/// A client configuration for [`auto_reconnect_server`] that connects to [`SUPPLIED_STREAM_DESTINATION`] through
+/// `connector`, with a TCP stream hook that counts its calls in `hooked`.
+fn supplied_stream_client_config(
+    connector: ironrdp_client::config::StreamConnector,
+    hooked: Arc<AtomicUsize>,
+) -> ironrdp_client::config::Config {
+    use ironrdp_client::config::{ConfigBuilder, Destination};
+
+    ConfigBuilder::new()
+        .with_destination(Destination::new(SUPPLIED_STREAM_DESTINATION).expect("destination"))
+        .with_username(USERNAME)
+        .with_password(PASSWORD)
+        .with_credssp(false)
+        .with_client_build(1)
+        .with_client_dir("C:\\")
+        .with_platform(MajorPlatformType::WINDOWS)
+        .with_client_name("client")
+        .with_clipboard(ironrdp_client::config::ClipboardType::Disable)
+        .with_stream_connector(connector)
+        .with_tcp_stream_hook(Arc::new(move |_| {
+            hooked.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }))
+        .build()
+        .expect("client configuration")
+}
+
+/// Waits for the next `Connected` or `AutoReconnected` event of a client, answering an auto-reconnect prompt with
+/// `Continue`, and fails on a connection failure or termination.
+async fn next_connection(output_rx: &mut ironrdp_client::output_channel::OutputEventReceiver) -> Result<(), String> {
+    use ironrdp_client::rdp::{AutoReconnectDecision, RdpOutputEvent};
+
+    loop {
+        match output_rx.recv().await {
+            Some(RdpOutputEvent::Connected | RdpOutputEvent::AutoReconnected) => return Ok(()),
+            Some(RdpOutputEvent::AutoReconnecting { response, .. }) => {
+                let _ = response.send(AutoReconnectDecision::Continue);
+            }
+            Some(RdpOutputEvent::ConnectionFailure(error)) => {
+                return Err(format!("the client failed to connect: {error:?}"));
+            }
+            Some(RdpOutputEvent::Terminated(result)) => return Err(format!("the client terminated: {result:?}")),
+            None => return Err("the client stopped".to_owned()),
+            _ => {}
+        }
+    }
+}
+
+/// An `RdpClient` whose stream connector supplies a stream runs the whole connection on it, TLS included, and
+/// neither dials TCP nor calls the TCP stream hook.
+#[tokio::test]
+async fn a_session_connects_over_a_supplied_stream() {
+    use ironrdp_client::rdp::RdpClient;
+
+    let (mut server, display_tx) = auto_reconnect_server(false);
+    let (connector, mut streams, asked) = in_memory_stream_connector();
+    let hooked = Arc::new(AtomicUsize::new(0));
+    let config = supplied_stream_client_config(connector, Arc::clone(&hooked));
+
+    let local = tokio::task::LocalSet::new();
+    let connected = Box::pin(local.run_until(async move {
+        let _display_tx = display_tx;
+        let server_task = tokio::task::spawn_local(async move {
+            while let Some(stream) = streams.recv().await {
+                let _ = server.run_connection(stream).await;
+            }
+        });
+        let (output_tx, mut output_rx) = ironrdp_client::output_channel::output_channel(64);
+        let client = RdpClient::new(config, output_tx);
+        let input = client.input_sender();
+        let client_task = tokio::task::spawn_local(client.run());
+
+        let connected = tokio::time::timeout(Duration::from_secs(20), next_connection(&mut output_rx))
+            .await
+            .unwrap_or_else(|_| Err("the client did not connect in time".to_owned()));
+        input.request_close();
+        client_task.await.unwrap();
+        server_task.abort();
+        connected
+    }))
+    .await;
+
+    connected.expect("the client connects over the supplied stream");
+    assert_eq!(*asked.lock().unwrap(), [SUPPLIED_STREAM_DESTINATION]);
+    assert_eq!(hooked.load(Ordering::SeqCst), 0, "no TCP stream, so no hook call");
+}
+
+/// After the supplied stream of a session breaks, the auto-reconnect asks the stream connector again, and the
+/// session resumes over the new stream.
+#[tokio::test]
+async fn the_connector_is_asked_again_for_a_reconnect() {
+    use ironrdp_client::rdp::RdpClient;
+
+    let (mut server, display_tx) = auto_reconnect_server(false);
+    let (connector, mut streams, asked) = in_memory_stream_connector();
+    let hooked = Arc::new(AtomicUsize::new(0));
+    let config = supplied_stream_client_config(connector, Arc::clone(&hooked));
+    let (cut_tx, mut cut_rx) = mpsc::unbounded_channel::<()>();
+
+    let local = tokio::task::LocalSet::new();
+    let reconnected = Box::pin(local.run_until(async move {
+        let _display_tx = display_tx;
+        let server_task = tokio::task::spawn_local(async move {
+            while let Some(stream) = streams.recv().await {
+                // Dropping the connection's future drops its stream, which breaks the link under the client.
+                tokio::select! {
+                    _ = server.run_connection(stream) => {}
+                    _ = cut_rx.recv() => {}
+                }
+            }
+        });
+        let (output_tx, mut output_rx) = ironrdp_client::output_channel::output_channel(64);
+        let client = RdpClient::new(config, output_tx).with_auto_reconnect(1);
+        let input = client.input_sender();
+        let client_task = tokio::task::spawn_local(client.run());
+
+        let reconnected = tokio::time::timeout(Duration::from_secs(30), async {
+            next_connection(&mut output_rx).await?;
+            while !input.auto_reconnect_cookie_available() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            cut_tx.send(()).map_err(|_| "the server is gone".to_owned())?;
+            next_connection(&mut output_rx).await
+        })
+        .await
+        .unwrap_or_else(|_| Err("the client did not reconnect in time".to_owned()));
+        input.request_close();
+        client_task.await.unwrap();
+        server_task.abort();
+        reconnected
+    }))
+    .await;
+
+    reconnected.expect("the client reconnects over a second supplied stream");
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [SUPPLIED_STREAM_DESTINATION, SUPPLIED_STREAM_DESTINATION],
+        "the connector is asked for the first connection and for the reconnect"
+    );
+    assert_eq!(hooked.load(Ordering::SeqCst), 0, "no TCP stream, so no hook call");
+}
+
 fn shutdown_test_client_config(
     address: SocketAddr,
     username: &str,

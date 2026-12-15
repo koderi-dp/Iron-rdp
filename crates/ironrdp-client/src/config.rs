@@ -78,6 +78,45 @@ impl fmt::Debug for GraphicsHandlerFactory {
 /// See [`ConfigBuilder::with_tcp_stream_hook`].
 pub type TcpStreamHook = Arc<dyn Fn(&tokio::net::TcpStream) -> std::io::Result<()> + Send + Sync>;
 
+/// Opens the stream of a direct connection in place of its TCP connection, or declines to.
+///
+/// See [`ConfigBuilder::with_stream_connector`].
+pub type StreamConnector = Arc<
+    dyn Fn(&Destination) -> core::pin::Pin<Box<dyn Future<Output = std::io::Result<Option<SuppliedStream>>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// A connected stream a [`StreamConnector`] supplies for a direct connection.
+pub struct SuppliedStream {
+    /// The stream the connection runs on, from the X.224 Connection Request on, TLS included.
+    pub(crate) stream: Box<dyn crate::rdp::AsyncReadWrite + Unpin + Send + Sync>,
+    /// The client address the connection reports to the server, where a TCP connection reports its socket's local
+    /// address.
+    pub(crate) local_addr: core::net::SocketAddr,
+}
+
+impl SuppliedStream {
+    /// A supplied `stream` that reports `local_addr` as the client's address.
+    pub fn new<S>(stream: S, local_addr: core::net::SocketAddr) -> Self
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync + 'static,
+    {
+        Self {
+            stream: Box::new(stream),
+            local_addr,
+        }
+    }
+}
+
+impl fmt::Debug for SuppliedStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SuppliedStream")
+            .field("local_addr", &self.local_addr)
+            .finish_non_exhaustive()
+    }
+}
+
 type StaticChannelFn = Arc<dyn Fn(&mut ironrdp_connector::ClientConnector, &PropertySet) + Send + Sync>;
 type DvcChannelFn = Arc<dyn Fn(&mut ironrdp_dvc::DrdynvcClient, &PropertySet) + Send + Sync>;
 
@@ -187,6 +226,7 @@ pub struct Config {
     pub(crate) fake_events_interval: Option<Duration>,
     pub(crate) tcp_connect_attempt_timeout: Option<Duration>,
     pub(crate) tcp_stream_hook: Option<TcpStreamHook>,
+    pub(crate) stream_connector: Option<StreamConnector>,
     pub(crate) channels: ChannelConfig,
     pub(crate) administrative_session: bool,
     pub(crate) load_balance_info: Option<String>,
@@ -354,6 +394,11 @@ impl Config {
         self.tcp_stream_hook.as_ref()
     }
 
+    /// Callback that may supply the stream of a direct connection in place of its TCP connection.
+    pub fn stream_connector(&self) -> Option<&StreamConnector> {
+        self.stream_connector.as_ref()
+    }
+
     /// Channel/codec runtime toggles.
     pub fn channels(&self) -> &ChannelConfig {
         &self.channels
@@ -450,6 +495,10 @@ impl fmt::Debug for Config {
         s.field(
             "tcp_stream_hook",
             &self.tcp_stream_hook.as_ref().map(|_| "<configured>"),
+        );
+        s.field(
+            "stream_connector",
+            &self.stream_connector.as_ref().map(|_| "<configured>"),
         );
         s.field("channels", &self.channels);
         s.field("administrative_session", &self.administrative_session);
@@ -1205,6 +1254,7 @@ pub struct ConfigBuilder {
     fake_events_interval: Option<Duration>,
     tcp_connect_attempt_timeout: Option<Duration>,
     tcp_stream_hook: Option<TcpStreamHook>,
+    stream_connector: Option<StreamConnector>,
     channels: ChannelConfig,
     #[cfg(any(feature = "sound", feature = "rdpdr"))]
     audio_quality_mode: Option<AudioQualityMode>,
@@ -2073,6 +2123,23 @@ impl ConfigBuilder {
     #[must_use]
     pub fn with_tcp_stream_hook(mut self, hook: TcpStreamHook) -> Self {
         self.tcp_stream_hook = Some(hook);
+        self
+    }
+
+    /// Set a callback that may supply the stream of a direct connection in place of its TCP connection.
+    ///
+    /// The client calls it where a direct connection would open its TCP connection, with the destination it would
+    /// connect to, on every connection attempt including reconnects. After a server redirection that destination is
+    /// the target as TLS names it, and the callback decides where that is: the addresses the redirection lists are
+    /// tried only by a TCP connection. A [`SuppliedStream`] carries the whole connection: X.224, the TLS upgrade,
+    /// CredSSP and the session. Such a connection does not call the TCP stream hook and does not offer the RDP UDP transport, since
+    /// it has no server address to send datagrams to. `Ok(None)` declines, and the client connects by TCP as it
+    /// would without the callback. An error fails the connection attempt. The bound set with
+    /// [`with_tcp_connect_attempt_timeout`](Self::with_tcp_connect_attempt_timeout) does not apply to the callback.
+    /// Gateway, WebSocket, named-pipe, Hyper-V socket and VM connections do not call it.
+    #[must_use]
+    pub fn with_stream_connector(mut self, connector: StreamConnector) -> Self {
+        self.stream_connector = Some(connector);
         self
     }
 
@@ -3208,6 +3275,7 @@ impl ConfigBuilder {
             fake_events_interval: self.fake_events_interval,
             tcp_connect_attempt_timeout: self.tcp_connect_attempt_timeout,
             tcp_stream_hook: self.tcp_stream_hook,
+            stream_connector: self.stream_connector,
             channels: self.channels,
             administrative_session: self.administrative_session,
             load_balance_info: self.load_balance_info,
