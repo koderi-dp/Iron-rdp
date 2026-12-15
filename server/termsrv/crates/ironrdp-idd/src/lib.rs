@@ -57,6 +57,30 @@ pub const fn ntstatus_to_u32(value: NTSTATUS) -> u32 {
 }
 
 pub const STATUS_NOT_SUPPORTED: NTSTATUS = ntstatus_from_u32(0xC000_00BB);
+pub const STATUS_UNSUCCESSFUL: NTSTATUS = ntstatus_from_u32(0xC000_0001);
+
+/// Runs the body of a callback Windows calls, so that a panic in it cannot unwind into Windows.
+///
+/// A panic that reaches an `extern "system"` boundary aborts the driver host and takes the
+/// session's display with it; here it becomes `STATUS_UNSUCCESSFUL`. This is the last line: the
+/// callbacks are written not to panic.
+pub(crate) fn guard_callback(callback: &str, body: impl FnOnce() -> NTSTATUS) -> NTSTATUS {
+    // The shared state the bodies touch is behind locks whose poisoning every user tolerates.
+    match std::panic::catch_unwind(core::panic::AssertUnwindSafe(body)) {
+        Ok(status) => status,
+        Err(_) => {
+            debug_trace(&format!("{callback}: panicked; returning STATUS_UNSUCCESSFUL"));
+            STATUS_UNSUCCESSFUL
+        }
+    }
+}
+
+/// Like [`guard_callback`], for callbacks that return nothing.
+pub(crate) fn guard_void_callback(callback: &str, body: impl FnOnce()) {
+    if std::panic::catch_unwind(core::panic::AssertUnwindSafe(body)).is_err() {
+        debug_trace(&format!("{callback}: panicked"));
+    }
+}
 
 pub(crate) const IDD_RUNTIME_ROOT: &str = r"C:\ProgramData\IronRDP\Idd";
 pub(crate) const IDD_RUNTIME_STATE_FILE: &str = r"C:\ProgramData\IronRDP\Idd\runtime-config.txt";
@@ -138,6 +162,10 @@ pub extern "system" fn DriverEntry(
     driver_object: *mut DRIVER_OBJECT,
     registry_path: *const UNICODE_STRING,
 ) -> NTSTATUS {
+    guard_callback("DriverEntry", || driver_entry(driver_object, registry_path))
+}
+
+fn driver_entry(driver_object: *mut DRIVER_OBJECT, registry_path: *const UNICODE_STRING) -> NTSTATUS {
     #[cfg(ironrdp_idd_link)]
     {
         debug_trace("DriverEntry: entered");
@@ -227,6 +255,28 @@ fn iddcx_callback_table() -> IddCxCallbackTable {
 
 #[cfg(test)]
 mod adapter_tests;
+
+#[cfg(test)]
+mod callback_guard_tests {
+    #[test]
+    fn a_panicking_callback_body_returns_a_failure_status() {
+        // oracle: plan 6 task 12, no panic unwinds across an extern "system" callback.
+        let status = super::guard_callback("test callback", || panic!("callback body panicked"));
+        assert_eq!(status, super::STATUS_UNSUCCESSFUL);
+    }
+
+    #[test]
+    fn a_returning_callback_body_keeps_its_status() {
+        // oracle: mutant replacing every status with the panic status.
+        assert_eq!(super::guard_callback("test callback", || 0x4000_0000), 0x4000_0000);
+    }
+
+    #[test]
+    fn a_panicking_void_callback_body_returns() {
+        // oracle: plan 6 task 12, no panic unwinds across an extern "system" callback.
+        super::guard_void_callback("test callback", || panic!("callback body panicked"));
+    }
+}
 
 #[cfg(test)]
 mod debug_trace_tests {

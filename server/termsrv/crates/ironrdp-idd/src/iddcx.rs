@@ -361,9 +361,12 @@ pub(crate) unsafe fn monitor_update_modes(
     modes: &mut [crate::monitor::IDDCX_TARGET_MODE],
 ) -> NTSTATUS {
     const IDDCX_UPDATE_REASON_CONFIGURATION_CONSTRAINTS: u32 = 4;
+    let Ok(target_mode_count) = u32::try_from(modes.len()) else {
+        return crate::ntstatus_from_u32(0xC000_000D); // STATUS_INVALID_PARAMETER
+    };
     let args = IDARG_IN_UPDATEMODES {
         Reason: IDDCX_UPDATE_REASON_CONFIGURATION_CONSTRAINTS,
-        TargetModeCount: u32::try_from(modes.len()).expect("target mode count fits in u32"),
+        TargetModeCount: target_mode_count,
         pTargetModes: modes.as_mut_ptr(),
     };
     // SAFETY: IddCx binds its function table before it calls into the driver.

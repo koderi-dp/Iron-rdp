@@ -142,6 +142,12 @@ pub(crate) extern "system" fn adapter_init_finished(
     adapter: IDDCX_ADAPTER,
     args: *const IDARG_IN_ADAPTER_INIT_FINISHED,
 ) -> NTSTATUS {
+    crate::guard_callback("EvtIddCxAdapterInitFinished", || {
+        adapter_init_finished_body(adapter, args)
+    })
+}
+
+fn adapter_init_finished_body(adapter: IDDCX_ADAPTER, args: *const IDARG_IN_ADAPTER_INIT_FINISHED) -> NTSTATUS {
     #[expect(
         clippy::cfg_not_test,
         reason = "The no-link adapter callback is a safe fallback; unit tests exercise the IddCx-backed path."
@@ -173,6 +179,12 @@ pub(crate) extern "system" fn adapter_commit_modes(
     adapter: IDDCX_ADAPTER,
     args: *const IDARG_IN_COMMITMODES,
 ) -> NTSTATUS {
+    crate::guard_callback("EvtIddCxAdapterCommitModes", || {
+        adapter_commit_modes_body(adapter, args)
+    })
+}
+
+fn adapter_commit_modes_body(adapter: IDDCX_ADAPTER, args: *const IDARG_IN_COMMITMODES) -> NTSTATUS {
     if args.is_null() {
         tracing::warn!("EvtIddCxAdapterCommitModes called with null args");
         return STATUS_INVALID_PARAMETER;
@@ -369,6 +381,17 @@ pub(crate) unsafe extern "system" fn device_d0_entry(
     device: crate::wdf::WDFDEVICE,
     previous_state: crate::wdf::WDF_POWER_DEVICE_STATE,
 ) -> NTSTATUS {
+    // SAFETY: WDF calls this callback with a live device during its D0 transition.
+    crate::guard_callback("EvtDeviceD0Entry", || unsafe {
+        device_d0_entry_body(device, previous_state)
+    })
+}
+
+#[cfg(any(test, ironrdp_idd_link))]
+unsafe fn device_d0_entry_body(
+    device: crate::wdf::WDFDEVICE,
+    previous_state: crate::wdf::WDF_POWER_DEVICE_STATE,
+) -> NTSTATUS {
     let _ = previous_state;
     crate::remote::set_device_active(true);
 
@@ -393,10 +416,12 @@ pub(crate) unsafe extern "system" fn device_d0_exit(
     _device: crate::wdf::WDFDEVICE,
     _target_state: crate::wdf::WDF_POWER_DEVICE_STATE,
 ) -> NTSTATUS {
-    crate::debug_trace("SESSION_PROOF_IDD_D0_EXIT_ENTERED");
-    crate::remote::set_device_active(false);
-    crate::debug_trace("SESSION_PROOF_IDD_D0_EXIT_COMPLETED");
-    STATUS_SUCCESS
+    crate::guard_callback("EvtDeviceD0Exit", || {
+        crate::debug_trace("SESSION_PROOF_IDD_D0_EXIT_ENTERED");
+        crate::remote::set_device_active(false);
+        crate::debug_trace("SESSION_PROOF_IDD_D0_EXIT_COMPLETED");
+        STATUS_SUCCESS
+    })
 }
 
 #[cfg(any(test, ironrdp_idd_link))]
@@ -406,9 +431,20 @@ pub(crate) unsafe extern "system" fn device_file_create(
     file_object: crate::wdf::WDFFILEOBJECT,
 ) {
     let _ = (device, file_object);
-    crate::debug_trace("EvtDeviceFileCreate: completing open request with STATUS_SUCCESS");
+    crate::guard_void_callback("EvtDeviceFileCreate", || {
+        crate::debug_trace("EvtDeviceFileCreate: completing open request with STATUS_SUCCESS");
+    });
     // SAFETY: WDF provided this request to the file-create callback.
     unsafe { crate::wdf::request_complete(request, STATUS_SUCCESS) };
+}
+
+#[cfg(any(test, ironrdp_idd_link))]
+pub(crate) unsafe extern "system" fn device_add(
+    driver: crate::wdf::WDFDRIVER,
+    device_init: *mut crate::wdf::WDFDEVICE_INIT,
+) -> NTSTATUS {
+    // SAFETY: WDF calls this callback with the device's initialization object.
+    crate::guard_callback("EvtDriverDeviceAdd", || unsafe { device_add_body(driver, device_init) })
 }
 
 #[cfg(any(test, ironrdp_idd_link))]
@@ -416,10 +452,7 @@ pub(crate) unsafe extern "system" fn device_file_create(
     clippy::fn_to_numeric_cast_any,
     reason = "IddCx stores type-erased callback addresses in its ABI function-pointer fields."
 )]
-pub(crate) unsafe extern "system" fn device_add(
-    _driver: crate::wdf::WDFDRIVER,
-    device_init: *mut crate::wdf::WDFDEVICE_INIT,
-) -> NTSTATUS {
+unsafe fn device_add_body(_driver: crate::wdf::WDFDRIVER, device_init: *mut crate::wdf::WDFDEVICE_INIT) -> NTSTATUS {
     use core::mem::transmute;
 
     use windows::Win32::Foundation::ERROR_ALREADY_EXISTS;
@@ -581,8 +614,13 @@ pub(crate) unsafe extern "system" fn device_add(
         r"\Global??\IronRdpIddVideo",
     ] {
         let mut symbolic_link_utf16: Vec<u16> = symbolic_link_name.encode_utf16().collect();
-        let symbolic_link_length = u16::try_from(symbolic_link_utf16.len() * size_of::<u16>())
-            .expect("static symbolic link name fits UNICODE_STRING");
+        let Some(symbolic_link_length) = symbolic_link_utf16
+            .len()
+            .checked_mul(size_of::<u16>())
+            .and_then(|length| u16::try_from(length).ok())
+        else {
+            continue;
+        };
         let symbolic_link = crate::UNICODE_STRING {
             Length: symbolic_link_length,
             MaximumLength: symbolic_link_length,

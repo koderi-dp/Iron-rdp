@@ -60,6 +60,21 @@ fn adapter_runtime_state() -> &'static Mutex<AdapterRuntimeState> {
     ADAPTER_RUNTIME_STATE.get_or_init(|| Mutex::new(AdapterRuntimeState::default()))
 }
 
+/// Poisons the runtime state's lock, as a panic while holding it would.
+#[cfg(test)]
+pub(crate) fn poison_runtime_state_for_tests() {
+    let _ = std::thread::spawn(|| {
+        let _guard = adapter_runtime_state().lock();
+        panic!("poison the runtime state for a test");
+    })
+    .join();
+}
+
+#[cfg(test)]
+pub(crate) fn clear_runtime_state_poison_for_tests() {
+    adapter_runtime_state().clear_poison();
+}
+
 fn optional_u32_text(value: Option<u32>) -> String {
     value
         .map(|value| value.to_string())
@@ -253,7 +268,9 @@ unsafe extern "system" fn display_timer_tick(timer: crate::wdf::WDFTIMER) {
     // Native display calls must stay here, never in a detached thread or a power callback.
     // UNTESTED: A native update must finish or abort during stop without waiting for parent cleanup.
     // Force that overlap when changing this callback; mocked rundown does not prove native progress.
-    maybe_request_display_config_update(timer);
+    crate::guard_void_callback("EvtTimerFunc(display update)", || {
+        maybe_request_display_config_update(timer)
+    });
 }
 
 #[cfg(any(test, ironrdp_idd_link))]
@@ -275,9 +292,13 @@ fn maybe_request_display_config_update(timer: crate::wdf::WDFTIMER) {
 
     let size = match DisplaySize::read(std::path::Path::new(DISPLAY_REQUEST_DIRECTORY), session_id) {
         Ok(size) => size,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            DisplaySize::new(1024, 768).expect("valid default display size")
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => match DisplaySize::new(1024, 768) {
+            Ok(size) => size,
+            Err(error) => {
+                tracing::error!(%error, "The default display size was refused");
+                return;
+            }
+        },
         Err(error) => {
             tracing::error!(%error, session_id, "Failed to read session display size");
             return;
@@ -417,7 +438,7 @@ fn maybe_request_display_config_update(timer: crate::wdf::WDFTIMER) {
 pub(crate) fn requested_display_size() -> Option<DisplaySize> {
     adapter_runtime_state()
         .lock()
-        .expect("adapter runtime state poisoned")
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .display_config_request_size
 }
 

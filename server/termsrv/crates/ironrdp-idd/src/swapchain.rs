@@ -34,6 +34,8 @@ use windows_core::Interface as _;
 #[cfg(any(test, ironrdp_idd_link))]
 const E_PENDING: windows_core::HRESULT = windows_core::HRESULT(-2147483638);
 
+const STATUS_INSUFFICIENT_RESOURCES: NTSTATUS = crate::ntstatus_from_u32(0xC000_009A);
+
 #[derive(Debug, Clone, Copy)]
 struct SendHandle(HANDLE);
 
@@ -450,7 +452,7 @@ impl SwapChainProcessor {
         #[cfg(any(test, ironrdp_idd_link))]
         let d3d_context = SendD3dDeviceContext(self.d3d_context.clone());
 
-        let join_handle = thread::spawn(move || {
+        let spawned = thread::Builder::new().name("ironrdp-idd-swapchain".to_owned()).spawn(move || {
             let _mmcss = try_enable_mmcss();
             tracing::info!(?render_adapter_luid, "IddCxSwapChain processing thread started");
 
@@ -646,6 +648,16 @@ impl SwapChainProcessor {
                 tracing::info!("IddCxSwapChain processing thread exiting (stub)");
             }
         });
+        let join_handle = match spawned {
+            Ok(join_handle) => join_handle,
+            Err(error) => {
+                crate::debug_trace(&format!(
+                    "SESSION_PROOF_IDD_SWAPCHAIN_THREAD_ERROR stage=spawn error={error}"
+                ));
+                tracing::warn!(%error, "Failed to start the swapchain processing thread");
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+        };
 
         *worker = Some(SwapChainWorker { stop, join_handle });
         STATUS_SUCCESS

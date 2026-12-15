@@ -319,7 +319,7 @@ fn sample_mode_signal_info(mode: SampleMode, v_sync_freq_divider: u8) -> DISPLAY
 
 fn default_monitor_mode(origin: u32, mode: SampleMode) -> IDDCX_MONITOR_MODE {
     IDDCX_MONITOR_MODE {
-        Size: u32::try_from(size_of::<IDDCX_MONITOR_MODE>()).expect("IDDCX_MONITOR_MODE size fits in u32"),
+        Size: const { crate::abi_size_u32::<IDDCX_MONITOR_MODE>() },
         Origin: origin,
         // For monitor modes, vSyncFreqDivider must be zero.
         MonitorVideoSignalInfo: sample_mode_signal_info(mode, 0),
@@ -329,7 +329,7 @@ fn default_monitor_mode(origin: u32, mode: SampleMode) -> IDDCX_MONITOR_MODE {
 fn default_target_mode(mode: SampleMode) -> IDDCX_TARGET_MODE {
     let signal_info = sample_mode_signal_info(mode, 1);
     IDDCX_TARGET_MODE {
-        Size: u32::try_from(size_of::<IDDCX_TARGET_MODE>()).expect("IDDCX_TARGET_MODE size fits in u32"),
+        Size: const { crate::abi_size_u32::<IDDCX_TARGET_MODE>() },
         TargetVideoSignalInfo: DISPLAYCONFIG_TARGET_MODE {
             targetVideoSignalInfo: signal_info,
         },
@@ -568,6 +568,15 @@ pub(crate) extern "system" fn parse_monitor_description(
     in_args: *const IDARG_IN_PARSEMONITORDESCRIPTION,
     out_args: *mut IDARG_OUT_PARSEMONITORDESCRIPTION,
 ) -> NTSTATUS {
+    crate::guard_callback("EvtIddCxParseMonitorDescription", || {
+        parse_monitor_description_body(in_args, out_args)
+    })
+}
+
+fn parse_monitor_description_body(
+    in_args: *const IDARG_IN_PARSEMONITORDESCRIPTION,
+    out_args: *mut IDARG_OUT_PARSEMONITORDESCRIPTION,
+) -> NTSTATUS {
     if in_args.is_null() || out_args.is_null() {
         tracing::warn!("EvtIddCxParseMonitorDescription called with null args");
         STATUS_NOT_SUPPORTED
@@ -629,6 +638,16 @@ pub(crate) extern "system" fn monitor_get_default_description_modes(
     in_args: *const IDARG_IN_GETDEFAULTDESCRIPTIONMODES,
     out_args: *mut IDARG_OUT_GETDEFAULTDESCRIPTIONMODES,
 ) -> NTSTATUS {
+    crate::guard_callback("EvtIddCxMonitorGetDefaultDescriptionModes", || {
+        monitor_get_default_description_modes_body(monitor, in_args, out_args)
+    })
+}
+
+fn monitor_get_default_description_modes_body(
+    monitor: IDDCX_MONITOR,
+    in_args: *const IDARG_IN_GETDEFAULTDESCRIPTIONMODES,
+    out_args: *mut IDARG_OUT_GETDEFAULTDESCRIPTIONMODES,
+) -> NTSTATUS {
     let _ = monitor;
 
     if in_args.is_null() || out_args.is_null() {
@@ -669,6 +688,16 @@ pub(crate) extern "system" fn monitor_query_target_modes(
     in_args: *const IDARG_IN_QUERYTARGETMODES,
     out_args: *mut IDARG_OUT_QUERYTARGETMODES,
 ) -> NTSTATUS {
+    crate::guard_callback("EvtIddCxMonitorQueryTargetModes", || {
+        monitor_query_target_modes_body(monitor, in_args, out_args)
+    })
+}
+
+fn monitor_query_target_modes_body(
+    monitor: IDDCX_MONITOR,
+    in_args: *const IDARG_IN_QUERYTARGETMODES,
+    out_args: *mut IDARG_OUT_QUERYTARGETMODES,
+) -> NTSTATUS {
     let _ = monitor;
 
     if in_args.is_null() || out_args.is_null() {
@@ -692,27 +721,20 @@ pub(crate) extern "system" fn monitor_query_target_modes(
         "EvtIddCxMonitorQueryTargetModes succeeded"
     );
     let primary_mode = TARGET_MODES[0];
+    // The first entry of `modes`, built here without indexing.
+    let primary_target = default_target_mode(primary_mode);
+    let primary_signal = &primary_target.TargetVideoSignalInfo.targetVideoSignalInfo;
     crate::debug_trace(&format!(
         "EvtIddCxMonitorQueryTargetModes: output_count={output_count} input_capacity={} copied_all={copied_all} first_mode={}x{}@{} pixel_rate={} v_sync_num={} v_sync_den={} additional_signal=0x{:08X}",
         in_args.TargetModeBufferInputCount,
         primary_mode.width,
         primary_mode.height,
         primary_mode.refresh_hz,
-        modes[0].TargetVideoSignalInfo.targetVideoSignalInfo.pixelRate,
-        modes[0].TargetVideoSignalInfo.targetVideoSignalInfo.vSyncFreq.Numerator,
-        modes[0]
-            .TargetVideoSignalInfo
-            .targetVideoSignalInfo
-            .vSyncFreq
-            .Denominator,
+        primary_signal.pixelRate,
+        primary_signal.vSyncFreq.Numerator,
+        primary_signal.vSyncFreq.Denominator,
         // SAFETY: we intentionally inspect the union using its raw `videoStandard` view.
-        unsafe {
-            modes[0]
-                .TargetVideoSignalInfo
-                .targetVideoSignalInfo
-                .Anonymous
-                .videoStandard
-        }
+        unsafe { primary_signal.Anonymous.videoStandard }
     ));
     STATUS_SUCCESS
 }
@@ -721,6 +743,12 @@ pub(crate) extern "system" fn monitor_assign_swapchain(
     monitor: IDDCX_MONITOR,
     in_args: *const IDARG_IN_SETSWAPCHAIN,
 ) -> NTSTATUS {
+    crate::guard_callback("EvtIddCxMonitorAssignSwapChain", || {
+        monitor_assign_swapchain_body(monitor, in_args)
+    })
+}
+
+fn monitor_assign_swapchain_body(monitor: IDDCX_MONITOR, in_args: *const IDARG_IN_SETSWAPCHAIN) -> NTSTATUS {
     tracing::trace!("EvtIddCxMonitorAssignSwapChain");
     crate::remote::note_swapchain_assignment(crate::remote::runtime_session_id());
 
@@ -743,6 +771,7 @@ pub(crate) extern "system" fn monitor_assign_swapchain(
     let status = processor.start();
     if status != STATUS_SUCCESS {
         tracing::warn!(status, "SwapChainProcessor start returned non-success status");
+        return status;
     }
 
     let mut swapchains = match active_swapchains().lock() {
@@ -763,6 +792,12 @@ pub(crate) extern "system" fn monitor_get_physical_size(
     monitor: IDDCX_MONITOR,
     out_args: *mut IDARG_OUT_MONITORGETPHYSICALSIZE,
 ) -> NTSTATUS {
+    crate::guard_callback("EvtIddCxMonitorGetPhysicalSize", || {
+        monitor_get_physical_size_body(monitor, out_args)
+    })
+}
+
+fn monitor_get_physical_size_body(monitor: IDDCX_MONITOR, out_args: *mut IDARG_OUT_MONITORGETPHYSICALSIZE) -> NTSTATUS {
     let _ = monitor;
 
     if out_args.is_null() {
@@ -786,12 +821,14 @@ pub(crate) extern "system" fn monitor_get_physical_size(
 }
 
 pub(crate) extern "system" fn monitor_unassign_swapchain(monitor: IDDCX_MONITOR) -> NTSTATUS {
-    tracing::trace!("EvtIddCxMonitorUnassignSwapChain");
-    crate::remote::note_swapchain_unassignment(crate::remote::runtime_session_id());
+    crate::guard_callback("EvtIddCxMonitorUnassignSwapChain", || {
+        tracing::trace!("EvtIddCxMonitorUnassignSwapChain");
+        crate::remote::note_swapchain_unassignment(crate::remote::runtime_session_id());
 
-    let _ = stop_swapchain_for_monitor(monitor);
+        let _ = stop_swapchain_for_monitor(monitor);
 
-    STATUS_SUCCESS
+        STATUS_SUCCESS
+    })
 }
 
 pub(crate) fn stop_swapchain_for_monitor(monitor: IDDCX_MONITOR) -> bool {
@@ -806,4 +843,36 @@ pub(crate) fn stop_swapchain_for_monitor(monitor: IDDCX_MONITOR) -> bool {
     }
 
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_mode_query_answers_while_the_runtime_state_is_poisoned() {
+        // oracle: plan 6 task 12, a poisoned lock in a callback becomes a status, not a panic.
+        crate::remote::poison_runtime_state_for_tests();
+        let empty_mode = default_target_mode(TARGET_MODES[0]);
+        let mut modes = [empty_mode; 32];
+        let in_args = IDARG_IN_QUERYTARGETMODES {
+            MonitorDescription: IDDCX_MONITOR_DESCRIPTION {
+                Size: crate::abi_size_u32::<IDDCX_MONITOR_DESCRIPTION>(),
+                Type: IDDCX_MONITOR_DESCRIPTION_TYPE_EDID,
+                DataSize: 0,
+                pData: core::ptr::null_mut(),
+            },
+            TargetModeBufferInputCount: 32,
+            pTargetModes: modes.as_mut_ptr(),
+        };
+        let mut out_args = IDARG_OUT_QUERYTARGETMODES {
+            TargetModeBufferOutputCount: 0,
+        };
+
+        let status = monitor_query_target_modes(core::ptr::null_mut(), &in_args, &mut out_args);
+        crate::remote::clear_runtime_state_poison_for_tests();
+
+        assert_eq!(status, STATUS_SUCCESS);
+        assert_eq!(out_args.TargetModeBufferOutputCount as usize, TARGET_MODES.len());
+    }
 }
