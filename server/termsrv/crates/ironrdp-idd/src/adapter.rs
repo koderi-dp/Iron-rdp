@@ -86,16 +86,37 @@ pub struct IDDCX_PATH {
     pub(crate) TargetVideoSignalInfo: DISPLAYCONFIG_VIDEO_SIGNAL_INFO,
 }
 
+// Sizes and offsets from the IddCx 1.4 header (`IddCx.h`), printed by a program built with MSVC
+// against it, for x64 and ARM64.
+const _: () = {
+    assert!(size_of::<IDDCX_PATH>() == 72);
+    assert!(core::mem::offset_of!(IDDCX_PATH, Size) == 0);
+    assert!(core::mem::offset_of!(IDDCX_PATH, MonitorObject) == 8);
+    assert!(core::mem::offset_of!(IDDCX_PATH, Flags) == 16);
+    assert!(core::mem::offset_of!(IDDCX_PATH, TargetVideoSignalInfo) == 24);
+};
+
 #[repr(C)]
 pub(crate) struct IDARG_IN_ADAPTER_INIT_FINISHED {
     pub(crate) AdapterInitStatus: NTSTATUS,
 }
+
+const _: () = {
+    assert!(size_of::<IDARG_IN_ADAPTER_INIT_FINISHED>() == 4);
+    assert!(core::mem::offset_of!(IDARG_IN_ADAPTER_INIT_FINISHED, AdapterInitStatus) == 0);
+};
 
 #[repr(C)]
 pub(crate) struct IDARG_IN_COMMITMODES {
     pub(crate) PathCount: u32,
     pub(crate) pPaths: *mut IDDCX_PATH,
 }
+
+const _: () = {
+    assert!(size_of::<IDARG_IN_COMMITMODES>() == 16);
+    assert!(core::mem::offset_of!(IDARG_IN_COMMITMODES, PathCount) == 0);
+    assert!(core::mem::offset_of!(IDARG_IN_COMMITMODES, pPaths) == 8);
+};
 
 #[derive(Debug, Clone, Copy)]
 pub struct IronRdpIddAdapter {

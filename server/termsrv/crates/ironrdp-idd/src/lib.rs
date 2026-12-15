@@ -108,6 +108,14 @@ pub struct UNICODE_STRING {
     pub Buffer: *mut u16,
 }
 
+// Size and offsets from `UNICODE_STRING` in the Windows SDK, as `wdf.h` uses it.
+const _: () = {
+    assert!(size_of::<UNICODE_STRING>() == 16);
+    assert!(core::mem::offset_of!(UNICODE_STRING, Length) == 0);
+    assert!(core::mem::offset_of!(UNICODE_STRING, MaximumLength) == 2);
+    assert!(core::mem::offset_of!(UNICODE_STRING, Buffer) == 8);
+};
+
 // Opaque IDDCX handles (IddCx types come from WDK headers / import libs).
 pub type IDDCX_ADAPTER = *mut c_void;
 pub type IDDCX_MONITOR = *mut c_void;

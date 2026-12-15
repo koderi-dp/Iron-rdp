@@ -13,6 +13,8 @@ pub(crate) struct IDD_DRIVER_GLOBALS {
 type PFN_IDD_CX = unsafe extern "system" fn();
 
 // Matches IddCx 1.4 (`IddCx0104`) headers.
+// Sizes and offsets asserted in this module come from the IddCx 1.4 header (`IddCx.h`), printed by a
+// program built with MSVC against it (with UMDF 2.33's `wdf.h`), for x64 and ARM64.
 const IDD_FUNCTION_TABLE_NUM_ENTRIES: usize = 25;
 
 unsafe extern "C" {
@@ -44,6 +46,10 @@ const _: () = {
         size_of::<IDDCX_MONITOR_DESCRIPTION>() == 24,
         "IDDCX_MONITOR_DESCRIPTION size mismatch"
     );
+    assert!(core::mem::offset_of!(IDDCX_MONITOR_DESCRIPTION, Size) == 0);
+    assert!(core::mem::offset_of!(IDDCX_MONITOR_DESCRIPTION, Type) == 4);
+    assert!(core::mem::offset_of!(IDDCX_MONITOR_DESCRIPTION, DataSize) == 8);
+    assert!(core::mem::offset_of!(IDDCX_MONITOR_DESCRIPTION, pData) == 16);
 };
 
 #[repr(C)]
@@ -61,6 +67,11 @@ const _: () = {
         size_of::<IDDCX_MONITOR_INFO>() == 56,
         "IDDCX_MONITOR_INFO size mismatch"
     );
+    assert!(core::mem::offset_of!(IDDCX_MONITOR_INFO, Size) == 0);
+    assert!(core::mem::offset_of!(IDDCX_MONITOR_INFO, MonitorType) == 4);
+    assert!(core::mem::offset_of!(IDDCX_MONITOR_INFO, ConnectorIndex) == 8);
+    assert!(core::mem::offset_of!(IDDCX_MONITOR_INFO, MonitorDescription) == 16);
+    assert!(core::mem::offset_of!(IDDCX_MONITOR_INFO, MonitorContainerId) == 40);
 };
 
 #[repr(C)]
@@ -74,6 +85,8 @@ const _: () = {
         size_of::<IDARG_IN_MONITORCREATE>() == 16,
         "IDARG_IN_MONITORCREATE size mismatch"
     );
+    assert!(core::mem::offset_of!(IDARG_IN_MONITORCREATE, ObjectAttributes) == 0);
+    assert!(core::mem::offset_of!(IDARG_IN_MONITORCREATE, pMonitorInfo) == 8);
 };
 
 #[repr(C)]
@@ -86,6 +99,7 @@ const _: () = {
         size_of::<IDARG_OUT_MONITORCREATE>() == 8,
         "IDARG_OUT_MONITORCREATE size mismatch"
     );
+    assert!(core::mem::offset_of!(IDARG_OUT_MONITORCREATE, MonitorObject) == 0);
 };
 
 #[repr(C)]
@@ -101,19 +115,31 @@ struct IDARG_IN_UPDATEMODES {
     pTargetModes: *mut crate::monitor::IDDCX_TARGET_MODE,
 }
 
-const _: () = assert!(size_of::<IDARG_IN_UPDATEMODES>() == 16);
+const _: () = {
+    assert!(size_of::<IDARG_IN_UPDATEMODES>() == 16);
+    assert!(core::mem::offset_of!(IDARG_IN_UPDATEMODES, Reason) == 0);
+    assert!(core::mem::offset_of!(IDARG_IN_UPDATEMODES, TargetModeCount) == 4);
+    assert!(core::mem::offset_of!(IDARG_IN_UPDATEMODES, pTargetModes) == 8);
+};
 
 const _: () = {
     assert!(
         size_of::<IDARG_OUT_MONITORARRIVAL>() == 12,
         "IDARG_OUT_MONITORARRIVAL size mismatch"
     );
+    assert!(core::mem::offset_of!(IDARG_OUT_MONITORARRIVAL, OsAdapterLuid) == 0);
+    assert!(core::mem::offset_of!(IDARG_OUT_MONITORARRIVAL, OsTargetId) == 8);
 };
 
 #[repr(C)]
 pub(crate) struct IDARG_IN_SWAPCHAINSETDEVICE {
     pub(crate) pDevice: *mut c_void,
 }
+
+const _: () = {
+    assert!(size_of::<IDARG_IN_SWAPCHAINSETDEVICE>() == 8);
+    assert!(core::mem::offset_of!(IDARG_IN_SWAPCHAINSETDEVICE, pDevice) == 0);
+};
 
 #[repr(C)]
 pub(crate) struct IDDCX_METADATA {
@@ -128,6 +154,13 @@ pub(crate) struct IDDCX_METADATA {
 
 const _: () = {
     assert!(size_of::<IDDCX_METADATA>() == 40, "IDDCX_METADATA size mismatch");
+    assert!(core::mem::offset_of!(IDDCX_METADATA, Size) == 0);
+    assert!(core::mem::offset_of!(IDDCX_METADATA, PresentationFrameNumber) == 4);
+    assert!(core::mem::offset_of!(IDDCX_METADATA, DirtyRectCount) == 8);
+    assert!(core::mem::offset_of!(IDDCX_METADATA, MoveRegionCount) == 12);
+    assert!(core::mem::offset_of!(IDDCX_METADATA, HwProtectedSurface) == 16);
+    assert!(core::mem::offset_of!(IDDCX_METADATA, PresentDisplayQPCTime) == 24);
+    assert!(core::mem::offset_of!(IDDCX_METADATA, pSurface) == 32);
 };
 
 #[repr(C)]
@@ -140,6 +173,7 @@ const _: () = {
         size_of::<IDARG_OUT_RELEASEANDACQUIREBUFFER>() == 40,
         "IDARG_OUT_RELEASEANDACQUIREBUFFER size mismatch"
     );
+    assert!(core::mem::offset_of!(IDARG_OUT_RELEASEANDACQUIREBUFFER, MetaData) == 0);
 };
 
 type PFN_IDDCX_SWAPCHAIN_SET_DEVICE =
@@ -180,6 +214,11 @@ type PFN_IDDCX_ADAPTER_DISPLAY_CONFIG_UPDATE = unsafe extern "system" fn(
 pub(crate) struct IDARG_OUT_GETVERSION {
     pub(crate) IddCxVersion: u32,
 }
+
+const _: () = {
+    assert!(size_of::<IDARG_OUT_GETVERSION>() == 4);
+    assert!(core::mem::offset_of!(IDARG_OUT_GETVERSION, IddCxVersion) == 0);
+};
 
 pub(crate) unsafe fn swapchain_set_device(swapchain: IDDCX_SWAPCHAIN, dxgi_device: *mut c_void) -> HRESULT {
     let in_args = IDARG_IN_SWAPCHAINSETDEVICE { pDevice: dxgi_device };
@@ -378,6 +417,17 @@ const _: () = {
         size_of::<IDD_CX_CLIENT_CONFIG>() == 168,
         "IDD_CX_CLIENT_CONFIG size mismatch"
     );
+    assert!(core::mem::offset_of!(IDD_CX_CLIENT_CONFIG, Size) == 0);
+    assert!(core::mem::offset_of!(IDD_CX_CLIENT_CONFIG, EvtIddCxDeviceIoControl) == 8);
+    assert!(core::mem::offset_of!(IDD_CX_CLIENT_CONFIG, EvtIddCxParseMonitorDescription) == 16);
+    assert!(core::mem::offset_of!(IDD_CX_CLIENT_CONFIG, EvtIddCxAdapterInitFinished) == 24);
+    assert!(core::mem::offset_of!(IDD_CX_CLIENT_CONFIG, EvtIddCxAdapterCommitModes) == 32);
+    assert!(core::mem::offset_of!(IDD_CX_CLIENT_CONFIG, EvtIddCxMonitorGetDefaultDescriptionModes) == 40);
+    assert!(core::mem::offset_of!(IDD_CX_CLIENT_CONFIG, EvtIddCxMonitorQueryTargetModes) == 48);
+    assert!(core::mem::offset_of!(IDD_CX_CLIENT_CONFIG, EvtIddCxMonitorAssignSwapChain) == 56);
+    assert!(core::mem::offset_of!(IDD_CX_CLIENT_CONFIG, EvtIddCxMonitorUnassignSwapChain) == 64);
+    assert!(core::mem::offset_of!(IDD_CX_CLIENT_CONFIG, EvtIddCxMonitorOPMDestroyProtectedOutput) == 152);
+    assert!(core::mem::offset_of!(IDD_CX_CLIENT_CONFIG, EvtIddCxMonitorGetPhysicalSize) == 160);
 };
 
 /// `IDDCX_ENDPOINT_VERSION` — version info for endpoint hardware/firmware.
@@ -398,6 +448,11 @@ const _: () = {
         size_of::<IDDCX_ENDPOINT_VERSION>() == 24,
         "IDDCX_ENDPOINT_VERSION size mismatch"
     );
+    assert!(core::mem::offset_of!(IDDCX_ENDPOINT_VERSION, Size) == 0);
+    assert!(core::mem::offset_of!(IDDCX_ENDPOINT_VERSION, MajorVer) == 4);
+    assert!(core::mem::offset_of!(IDDCX_ENDPOINT_VERSION, MinorVer) == 8);
+    assert!(core::mem::offset_of!(IDDCX_ENDPOINT_VERSION, Build) == 12);
+    assert!(core::mem::offset_of!(IDDCX_ENDPOINT_VERSION, SKU) == 16);
 };
 
 /// `IDDCX_ENDPOINT_DIAGNOSTIC_INFO` — adapter endpoint metadata for telemetry.
@@ -439,6 +494,14 @@ const _: () = {
         size_of::<IDDCX_ENDPOINT_DIAGNOSTIC_INFO>() == 56,
         "IDDCX_ENDPOINT_DIAGNOSTIC_INFO size mismatch"
     );
+    assert!(core::mem::offset_of!(IDDCX_ENDPOINT_DIAGNOSTIC_INFO, Size) == 0);
+    assert!(core::mem::offset_of!(IDDCX_ENDPOINT_DIAGNOSTIC_INFO, TransmissionType) == 4);
+    assert!(core::mem::offset_of!(IDDCX_ENDPOINT_DIAGNOSTIC_INFO, pEndPointFriendlyName) == 8);
+    assert!(core::mem::offset_of!(IDDCX_ENDPOINT_DIAGNOSTIC_INFO, pEndPointModelName) == 16);
+    assert!(core::mem::offset_of!(IDDCX_ENDPOINT_DIAGNOSTIC_INFO, pEndPointManufacturerName) == 24);
+    assert!(core::mem::offset_of!(IDDCX_ENDPOINT_DIAGNOSTIC_INFO, pHardwareVersion) == 32);
+    assert!(core::mem::offset_of!(IDDCX_ENDPOINT_DIAGNOSTIC_INFO, pFirmwareVersion) == 40);
+    assert!(core::mem::offset_of!(IDDCX_ENDPOINT_DIAGNOSTIC_INFO, GammaSupport) == 48);
 };
 
 /// `IDDCX_ADAPTER_CAPS` — adapter capabilities passed to `IddCxAdapterInitAsync`.
@@ -475,6 +538,12 @@ const _: () = {
         size_of::<IDDCX_ADAPTER_CAPS>() == 88,
         "IDDCX_ADAPTER_CAPS size mismatch"
     );
+    assert!(core::mem::offset_of!(IDDCX_ADAPTER_CAPS, Size) == 0);
+    assert!(core::mem::offset_of!(IDDCX_ADAPTER_CAPS, Flags) == 4);
+    assert!(core::mem::offset_of!(IDDCX_ADAPTER_CAPS, MaxDisplayPipelineRate) == 8);
+    assert!(core::mem::offset_of!(IDDCX_ADAPTER_CAPS, MaxMonitorsSupported) == 16);
+    assert!(core::mem::offset_of!(IDDCX_ADAPTER_CAPS, EndPointDiagnostics) == 24);
+    assert!(core::mem::offset_of!(IDDCX_ADAPTER_CAPS, StaticDesktopReencodeFrameCount) == 80);
 };
 
 /// `IDARG_IN_ADAPTER_INIT` — input to `IddCxAdapterInitAsync`.
@@ -492,6 +561,9 @@ const _: () = {
         size_of::<IDARG_IN_ADAPTER_INIT>() == 24,
         "IDARG_IN_ADAPTER_INIT size mismatch"
     );
+    assert!(core::mem::offset_of!(IDARG_IN_ADAPTER_INIT, WdfDevice) == 0);
+    assert!(core::mem::offset_of!(IDARG_IN_ADAPTER_INIT, pCaps) == 8);
+    assert!(core::mem::offset_of!(IDARG_IN_ADAPTER_INIT, ObjectAttributes) == 16);
 };
 
 /// `IDARG_OUT_ADAPTER_INIT` — output from `IddCxAdapterInitAsync`.
@@ -507,6 +579,7 @@ const _: () = {
         size_of::<IDARG_OUT_ADAPTER_INIT>() == 8,
         "IDARG_OUT_ADAPTER_INIT size mismatch"
     );
+    assert!(core::mem::offset_of!(IDARG_OUT_ADAPTER_INIT, AdapterObject) == 0);
 };
 
 #[repr(C)]
@@ -528,6 +601,16 @@ const _: () = {
         size_of::<IDDCX_DISPLAYCONFIGPATH>() == 64,
         "IDDCX_DISPLAYCONFIGPATH size mismatch"
     );
+    assert!(core::mem::offset_of!(IDDCX_DISPLAYCONFIGPATH, Size) == 0);
+    assert!(core::mem::offset_of!(IDDCX_DISPLAYCONFIGPATH, MonitorObject) == 8);
+    assert!(core::mem::offset_of!(IDDCX_DISPLAYCONFIGPATH, Position) == 16);
+    assert!(core::mem::offset_of!(IDDCX_DISPLAYCONFIGPATH, Resolution) == 24);
+    assert!(core::mem::offset_of!(IDDCX_DISPLAYCONFIGPATH, Rotation) == 32);
+    assert!(core::mem::offset_of!(IDDCX_DISPLAYCONFIGPATH, RefreshRate) == 36);
+    assert!(core::mem::offset_of!(IDDCX_DISPLAYCONFIGPATH, VSyncFreqDivider) == 44);
+    assert!(core::mem::offset_of!(IDDCX_DISPLAYCONFIGPATH, MonitorScaleFactor) == 48);
+    assert!(core::mem::offset_of!(IDDCX_DISPLAYCONFIGPATH, PhysicalWidthOverride) == 52);
+    assert!(core::mem::offset_of!(IDDCX_DISPLAYCONFIGPATH, PhysicalHeightOverride) == 56);
 };
 
 #[repr(C)]
@@ -541,6 +624,8 @@ const _: () = {
         size_of::<IDARG_IN_ADAPTERDISPLAYCONFIGUPDATE>() == 16,
         "IDARG_IN_ADAPTERDISPLAYCONFIGUPDATE size mismatch"
     );
+    assert!(core::mem::offset_of!(IDARG_IN_ADAPTERDISPLAYCONFIGUPDATE, PathCount) == 0);
+    assert!(core::mem::offset_of!(IDARG_IN_ADAPTERDISPLAYCONFIGUPDATE, pPaths) == 8);
 };
 
 #[repr(C)]
@@ -548,6 +633,12 @@ pub(crate) struct IDARG_OUT_MONITORGETPHYSICALSIZE {
     pub PhysicalWidth: u32,
     pub PhysicalHeight: u32,
 }
+
+const _: () = {
+    assert!(size_of::<IDARG_OUT_MONITORGETPHYSICALSIZE>() == 8);
+    assert!(core::mem::offset_of!(IDARG_OUT_MONITORGETPHYSICALSIZE, PhysicalWidth) == 0);
+    assert!(core::mem::offset_of!(IDARG_OUT_MONITORGETPHYSICALSIZE, PhysicalHeight) == 4);
+};
 
 // UTF-16 null-terminated string constants for endpoint diagnostics.
 // "IronRDP IDD" (11 chars + null = 12 elements)

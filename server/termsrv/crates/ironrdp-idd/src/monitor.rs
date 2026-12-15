@@ -128,6 +128,16 @@ struct IDDCX_MONITOR_DESCRIPTION {
     pData: *mut c_void,
 }
 
+// Sizes and offsets from the IddCx 1.4 header (`IddCx.h`), printed by a program built with MSVC
+// against it, for x64 and ARM64.
+const _: () = {
+    assert!(size_of::<IDDCX_MONITOR_DESCRIPTION>() == 24);
+    assert!(core::mem::offset_of!(IDDCX_MONITOR_DESCRIPTION, Size) == 0);
+    assert!(core::mem::offset_of!(IDDCX_MONITOR_DESCRIPTION, Type) == 4);
+    assert!(core::mem::offset_of!(IDDCX_MONITOR_DESCRIPTION, DataSize) == 8);
+    assert!(core::mem::offset_of!(IDDCX_MONITOR_DESCRIPTION, pData) == 16);
+};
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct IDDCX_MONITOR_MODE {
@@ -135,6 +145,13 @@ struct IDDCX_MONITOR_MODE {
     Origin: u32,
     MonitorVideoSignalInfo: DISPLAYCONFIG_VIDEO_SIGNAL_INFO,
 }
+
+const _: () = {
+    assert!(size_of::<IDDCX_MONITOR_MODE>() == 56);
+    assert!(core::mem::offset_of!(IDDCX_MONITOR_MODE, Size) == 0);
+    assert!(core::mem::offset_of!(IDDCX_MONITOR_MODE, Origin) == 4);
+    assert!(core::mem::offset_of!(IDDCX_MONITOR_MODE, MonitorVideoSignalInfo) == 8);
+};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -144,6 +161,13 @@ pub(crate) struct IDDCX_TARGET_MODE {
     RequiredBandwidth: u64,
 }
 
+const _: () = {
+    assert!(size_of::<IDDCX_TARGET_MODE>() == 64);
+    assert!(core::mem::offset_of!(IDDCX_TARGET_MODE, Size) == 0);
+    assert!(core::mem::offset_of!(IDDCX_TARGET_MODE, TargetVideoSignalInfo) == 8);
+    assert!(core::mem::offset_of!(IDDCX_TARGET_MODE, RequiredBandwidth) == 56);
+};
+
 #[repr(C)]
 pub(crate) struct IDARG_IN_PARSEMONITORDESCRIPTION {
     MonitorDescription: IDDCX_MONITOR_DESCRIPTION,
@@ -151,11 +175,24 @@ pub(crate) struct IDARG_IN_PARSEMONITORDESCRIPTION {
     pMonitorModes: *mut IDDCX_MONITOR_MODE,
 }
 
+const _: () = {
+    assert!(size_of::<IDARG_IN_PARSEMONITORDESCRIPTION>() == 40);
+    assert!(core::mem::offset_of!(IDARG_IN_PARSEMONITORDESCRIPTION, MonitorDescription) == 0);
+    assert!(core::mem::offset_of!(IDARG_IN_PARSEMONITORDESCRIPTION, MonitorModeBufferInputCount) == 24);
+    assert!(core::mem::offset_of!(IDARG_IN_PARSEMONITORDESCRIPTION, pMonitorModes) == 32);
+};
+
 #[repr(C)]
 pub(crate) struct IDARG_OUT_PARSEMONITORDESCRIPTION {
     MonitorModeBufferOutputCount: u32,
     PreferredMonitorModeIdx: u32,
 }
+
+const _: () = {
+    assert!(size_of::<IDARG_OUT_PARSEMONITORDESCRIPTION>() == 8);
+    assert!(core::mem::offset_of!(IDARG_OUT_PARSEMONITORDESCRIPTION, MonitorModeBufferOutputCount) == 0);
+    assert!(core::mem::offset_of!(IDARG_OUT_PARSEMONITORDESCRIPTION, PreferredMonitorModeIdx) == 4);
+};
 
 #[repr(C)]
 pub(crate) struct IDARG_IN_GETDEFAULTDESCRIPTIONMODES {
@@ -163,11 +200,28 @@ pub(crate) struct IDARG_IN_GETDEFAULTDESCRIPTIONMODES {
     pDefaultMonitorModes: *mut IDDCX_MONITOR_MODE,
 }
 
+const _: () = {
+    assert!(size_of::<IDARG_IN_GETDEFAULTDESCRIPTIONMODES>() == 16);
+    assert!(core::mem::offset_of!(IDARG_IN_GETDEFAULTDESCRIPTIONMODES, DefaultMonitorModeBufferInputCount) == 0);
+    assert!(core::mem::offset_of!(IDARG_IN_GETDEFAULTDESCRIPTIONMODES, pDefaultMonitorModes) == 8);
+};
+
 #[repr(C)]
 pub(crate) struct IDARG_OUT_GETDEFAULTDESCRIPTIONMODES {
     DefaultMonitorModeBufferOutputCount: u32,
     PreferredMonitorModeIdx: u32,
 }
+
+const _: () = {
+    assert!(size_of::<IDARG_OUT_GETDEFAULTDESCRIPTIONMODES>() == 8);
+    assert!(
+        core::mem::offset_of!(
+            IDARG_OUT_GETDEFAULTDESCRIPTIONMODES,
+            DefaultMonitorModeBufferOutputCount
+        ) == 0
+    );
+    assert!(core::mem::offset_of!(IDARG_OUT_GETDEFAULTDESCRIPTIONMODES, PreferredMonitorModeIdx) == 4);
+};
 
 #[repr(C)]
 pub(crate) struct IDARG_IN_QUERYTARGETMODES {
@@ -176,10 +230,22 @@ pub(crate) struct IDARG_IN_QUERYTARGETMODES {
     pTargetModes: *mut IDDCX_TARGET_MODE,
 }
 
+const _: () = {
+    assert!(size_of::<IDARG_IN_QUERYTARGETMODES>() == 40);
+    assert!(core::mem::offset_of!(IDARG_IN_QUERYTARGETMODES, MonitorDescription) == 0);
+    assert!(core::mem::offset_of!(IDARG_IN_QUERYTARGETMODES, TargetModeBufferInputCount) == 24);
+    assert!(core::mem::offset_of!(IDARG_IN_QUERYTARGETMODES, pTargetModes) == 32);
+};
+
 #[repr(C)]
 pub(crate) struct IDARG_OUT_QUERYTARGETMODES {
     TargetModeBufferOutputCount: u32,
 }
+
+const _: () = {
+    assert!(size_of::<IDARG_OUT_QUERYTARGETMODES>() == 4);
+    assert!(core::mem::offset_of!(IDARG_OUT_QUERYTARGETMODES, TargetModeBufferOutputCount) == 0);
+};
 
 #[repr(C)]
 pub(crate) struct IDARG_IN_SETSWAPCHAIN {
@@ -187,6 +253,13 @@ pub(crate) struct IDARG_IN_SETSWAPCHAIN {
     pub(crate) hNextSurfaceAvailable: HANDLE,
     pub(crate) RenderAdapterLuid: LUID,
 }
+
+const _: () = {
+    assert!(size_of::<IDARG_IN_SETSWAPCHAIN>() == 24);
+    assert!(core::mem::offset_of!(IDARG_IN_SETSWAPCHAIN, hSwapChain) == 0);
+    assert!(core::mem::offset_of!(IDARG_IN_SETSWAPCHAIN, hNextSurfaceAvailable) == 8);
+    assert!(core::mem::offset_of!(IDARG_IN_SETSWAPCHAIN, RenderAdapterLuid) == 16);
+};
 
 #[cfg(any(test, ironrdp_idd_link))]
 pub(crate) use crate::iddcx::IDARG_OUT_MONITORGETPHYSICALSIZE;

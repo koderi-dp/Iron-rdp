@@ -48,7 +48,20 @@ pub(crate) struct WDF_TIMER_CONFIG {
     pub(crate) UseHighResolutionTimer: u64,
 }
 
-const _: () = assert!(size_of::<WDF_TIMER_CONFIG>() == 40);
+// Sizes and offsets in this module come from the UMDF 2.33 headers (`wdftimer.h`, `wdfdriver.h`,
+// `wdfobject.h`, `wdfdevice.h`), printed by a program built with MSVC against them, for x64 and ARM64.
+const _: () = {
+    use core::mem::offset_of;
+    assert!(size_of::<WDF_TIMER_CONFIG>() == 40);
+    assert!(offset_of!(WDF_TIMER_CONFIG, Size) == 0);
+    assert!(offset_of!(WDF_TIMER_CONFIG, EvtTimerFunc) == 8);
+    assert!(offset_of!(WDF_TIMER_CONFIG, Period) == 16);
+    assert!(offset_of!(WDF_TIMER_CONFIG, AutomaticSerialization) == 20);
+    assert!(offset_of!(WDF_TIMER_CONFIG, TolerableDelay) == 24);
+    // The header declares `DECLSPEC_ALIGN(8) BOOLEAN UseHighResolutionTimer`; a u64 holding 0 or 1
+    // has the same offset, alignment and low byte.
+    assert!(offset_of!(WDF_TIMER_CONFIG, UseHighResolutionTimer) == 32);
+};
 
 // ─────────────────────────── Opaque WDF globals ──────────────────────────────────────────────
 
@@ -109,6 +122,11 @@ pub struct WDF_DRIVER_CONFIG {
 
 const _: () = {
     assert!(size_of::<WDF_DRIVER_CONFIG>() == 32, "WDF_DRIVER_CONFIG size mismatch");
+    assert!(core::mem::offset_of!(WDF_DRIVER_CONFIG, Size) == 0);
+    assert!(core::mem::offset_of!(WDF_DRIVER_CONFIG, EvtDriverDeviceAdd) == 8);
+    assert!(core::mem::offset_of!(WDF_DRIVER_CONFIG, EvtDriverUnload) == 16);
+    assert!(core::mem::offset_of!(WDF_DRIVER_CONFIG, DriverInitFlags) == 24);
+    assert!(core::mem::offset_of!(WDF_DRIVER_CONFIG, DriverPoolTag) == 28);
 };
 
 /// `WDF_OBJECT_ATTRIBUTES` — optional attributes passed to WDF object creation functions.
@@ -147,6 +165,14 @@ const _: () = {
         size_of::<WDF_OBJECT_ATTRIBUTES>() == 56,
         "WDF_OBJECT_ATTRIBUTES size mismatch",
     );
+    assert!(core::mem::offset_of!(WDF_OBJECT_ATTRIBUTES, Size) == 0);
+    assert!(core::mem::offset_of!(WDF_OBJECT_ATTRIBUTES, EvtCleanupCallback) == 8);
+    assert!(core::mem::offset_of!(WDF_OBJECT_ATTRIBUTES, EvtDestroyCallback) == 16);
+    assert!(core::mem::offset_of!(WDF_OBJECT_ATTRIBUTES, ExecutionLevel) == 24);
+    assert!(core::mem::offset_of!(WDF_OBJECT_ATTRIBUTES, SynchronizationScope) == 28);
+    assert!(core::mem::offset_of!(WDF_OBJECT_ATTRIBUTES, ParentObject) == 32);
+    assert!(core::mem::offset_of!(WDF_OBJECT_ATTRIBUTES, ContextSizeOverride) == 40);
+    assert!(core::mem::offset_of!(WDF_OBJECT_ATTRIBUTES, ContextTypeInfo) == 48);
 };
 
 impl WDF_OBJECT_ATTRIBUTES {
@@ -177,6 +203,17 @@ pub struct WDF_FILEOBJECT_CONFIG {
     pub AutoForwardCleanupClose: WDF_TRI_STATE,
     pub FileObjectClass: WDF_FILEOBJECT_CLASS,
 }
+
+const _: () = {
+    use core::mem::offset_of;
+    assert!(size_of::<WDF_FILEOBJECT_CONFIG>() == 40);
+    assert!(offset_of!(WDF_FILEOBJECT_CONFIG, Size) == 0);
+    assert!(offset_of!(WDF_FILEOBJECT_CONFIG, EvtDeviceFileCreate) == 8);
+    assert!(offset_of!(WDF_FILEOBJECT_CONFIG, EvtFileClose) == 16);
+    assert!(offset_of!(WDF_FILEOBJECT_CONFIG, EvtFileCleanup) == 24);
+    assert!(offset_of!(WDF_FILEOBJECT_CONFIG, AutoForwardCleanupClose) == 32);
+    assert!(offset_of!(WDF_FILEOBJECT_CONFIG, FileObjectClass) == 36);
+};
 
 impl WDF_FILEOBJECT_CONFIG {
     pub const fn init(evt_device_file_create: Option<PFN_WDF_DEVICE_FILE_CREATE>) -> Self {
@@ -221,6 +258,10 @@ const _: () = {
         size_of::<WDF_PNPPOWER_EVENT_CALLBACKS>() == 144,
         "WDF_PNPPOWER_EVENT_CALLBACKS size mismatch",
     );
+    assert!(core::mem::offset_of!(WDF_PNPPOWER_EVENT_CALLBACKS, Size) == 0);
+    assert!(core::mem::offset_of!(WDF_PNPPOWER_EVENT_CALLBACKS, EvtDeviceD0Entry) == 8);
+    assert!(core::mem::offset_of!(WDF_PNPPOWER_EVENT_CALLBACKS, EvtDeviceD0Exit) == 24);
+    assert!(core::mem::offset_of!(WDF_PNPPOWER_EVENT_CALLBACKS, EvtDeviceUsageNotificationEx) == 136);
 };
 
 impl WDF_PNPPOWER_EVENT_CALLBACKS {
@@ -282,7 +323,14 @@ struct WDF_DEVICE_PROPERTY_DATA {
     Flags: u32,
 }
 
-const _: () = assert!(size_of::<WDF_DEVICE_PROPERTY_DATA>() == 24);
+const _: () = {
+    use core::mem::offset_of;
+    assert!(size_of::<WDF_DEVICE_PROPERTY_DATA>() == 24);
+    assert!(offset_of!(WDF_DEVICE_PROPERTY_DATA, Size) == 0);
+    assert!(offset_of!(WDF_DEVICE_PROPERTY_DATA, PropertyKey) == 8);
+    assert!(offset_of!(WDF_DEVICE_PROPERTY_DATA, Lcid) == 16);
+    assert!(offset_of!(WDF_DEVICE_PROPERTY_DATA, Flags) == 20);
+};
 
 type PFN_WDF_DEVICE_QUERY_PROPERTY_EX = unsafe extern "system" fn(
     globals: *mut WDF_DRIVER_GLOBALS,
