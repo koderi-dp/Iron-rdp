@@ -114,7 +114,7 @@ The PFX and private key stay on the build machine; these public fixtures must ne
 Use `ironrdp-agent`, not `mstsc` or MsRdpEx, for VM RDP connections; see the [TermSrv connection instructions][termsrv-rdp].
 
 Swapchain processing acquires and releases IddCx buffers, waits for new frames, and optionally reads frames back for diagnostics.
-Runtime traces are written to `C:\ProgramData\IronRDP\Idd\ironrdp-idd-debug.log`.
+Runtime traces are off by default. They are written only when the driver host's environment variable `IRONRDP_IDD_DEBUG_TRACE_FILE` names a file, and that file stops growing at 4 MiB.
 Use [find-wdk-tools.ps1](scripts/find-wdk-tools.ps1) to confirm that the required WDK headers, import libraries, and `Inf2Cat.exe` are present.
 
 [psign-fixtures]: https://github.com/Devolutions/psign/tree/2a7a928a7db8479ca4c96273579aac8c85f60a09/tests/fixtures/devolutions-authenticode

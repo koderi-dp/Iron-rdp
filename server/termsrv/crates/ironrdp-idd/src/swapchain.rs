@@ -356,8 +356,8 @@ fn maybe_dump_swapchain_surface_bmp(
 
     write_bmp_bgra32(&path, width, height, &packed)?;
     crate::debug_trace(&format!(
-        "SESSION_PROOF_IDD_SWAPCHAIN_DUMP session_id={session_id} presentation_frame_number={presentation_frame_number} width={width} height={height} path={}",
-        path.display()
+        "SESSION_PROOF_IDD_SWAPCHAIN_DUMP session_id={session_id} presentation_frame_number={presentation_frame_number} width={width} height={height} file={}",
+        path.file_name().unwrap_or_default().display()
     ));
 
     if IDD_FIRST_FRAME_SESSION.load(Ordering::Relaxed) != session_id {

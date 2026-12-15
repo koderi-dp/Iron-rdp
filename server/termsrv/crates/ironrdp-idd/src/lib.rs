@@ -60,39 +60,46 @@ pub const STATUS_NOT_SUPPORTED: NTSTATUS = ntstatus_from_u32(0xC000_00BB);
 
 pub(crate) const IDD_RUNTIME_ROOT: &str = r"C:\ProgramData\IronRDP\Idd";
 pub(crate) const IDD_RUNTIME_STATE_FILE: &str = r"C:\ProgramData\IronRDP\Idd\runtime-config.txt";
-pub(crate) const IDD_DEBUG_TRACE_FILE: &str = r"C:\ProgramData\IronRDP\Idd\ironrdp-idd-debug.log";
+/// The driver's debug log is written only when this environment variable of the driver host names
+/// a file. It is off by default.
+pub(crate) const IDD_DEBUG_TRACE_SETTING: &str = "IRONRDP_IDD_DEBUG_TRACE_FILE";
+
+/// The debug log stops growing at this size; later lines are dropped.
+pub(crate) const IDD_DEBUG_TRACE_CAP: u64 = 4 * 1024 * 1024;
 
 pub(crate) fn debug_trace(message: &str) {
-    use std::fs::{OpenOptions, create_dir_all};
-    use std::io::Write as _;
-    use std::path::PathBuf;
+    debug_trace_to(std::env::var_os(IDD_DEBUG_TRACE_SETTING).as_deref(), message);
+}
+
+fn debug_trace_to(setting: Option<&std::ffi::OsStr>, message: &str) {
+    let Some(path) = setting.filter(|path| !path.is_empty()) else {
+        return;
+    };
 
     // SAFETY: Reading the calling thread ID has no preconditions.
     let thread_id = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
     let line = format!("pid={} tid={thread_id} {message}\n", std::process::id());
-    let mut candidates = Vec::with_capacity(4);
+    let _ = append_capped(std::path::Path::new(path), line.as_bytes(), IDD_DEBUG_TRACE_CAP);
+}
 
-    if let Ok(path) = std::env::var("IRONRDP_IDD_DEBUG_TRACE_FILE") {
-        candidates.push(PathBuf::from(path));
+/// Appends `bytes` to the file at `path` unless that would take it past `cap` bytes.
+///
+/// Returns whether the bytes were written. Writers in this process are serialized, so the file
+/// never passes the cap from this process.
+fn append_capped(path: &std::path::Path, bytes: &[u8], cap: u64) -> std::io::Result<bool> {
+    use std::io::Write as _;
+
+    static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = WRITE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    let length = file.metadata()?.len();
+    let added = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if length.checked_add(added).is_none_or(|total| cap < total) {
+        return Ok(false);
     }
-
-    candidates.push(PathBuf::from(IDD_DEBUG_TRACE_FILE));
-    candidates.push(PathBuf::from(r"C:\Windows\Temp\ironrdp-idd-debug.log"));
-
-    if let Ok(temp_dir) = std::env::var("TEMP") {
-        candidates.push(PathBuf::from(temp_dir).join("ironrdp-idd-debug.log"));
-    }
-
-    for path in candidates {
-        if let Some(parent) = path.parent() {
-            let _ = create_dir_all(parent);
-        }
-
-        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-            let _ = file.write_all(line.as_bytes());
-            return;
-        }
-    }
+    file.write_all(bytes)?;
+    Ok(true)
 }
 
 // Opaque stand-ins for WDK types. The real UMDF/KMDF integration will replace these.
@@ -220,3 +227,104 @@ fn iddcx_callback_table() -> IddCxCallbackTable {
 
 #[cfg(test)]
 mod adapter_tests;
+
+#[cfg(test)]
+mod debug_trace_tests {
+    use std::path::PathBuf;
+
+    fn former_default_logs() -> Vec<PathBuf> {
+        vec![
+            PathBuf::from(r"C:\ProgramData\IronRDP\Idd\ironrdp-idd-debug.log"),
+            PathBuf::from(r"C:\Windows\Temp\ironrdp-idd-debug.log"),
+            std::env::temp_dir().join("ironrdp-idd-debug.log"),
+        ]
+    }
+
+    fn lengths(paths: &[PathBuf]) -> Vec<Option<u64>> {
+        paths
+            .iter()
+            .map(|path| std::fs::metadata(path).ok().map(|metadata| metadata.len()))
+            .collect()
+    }
+
+    #[test]
+    fn nothing_is_written_without_the_setting() {
+        // oracle: plan 6 task 12, the log is off unless a setting turns it on.
+        assert!(
+            std::env::var_os("IRONRDP_IDD_DEBUG_TRACE_FILE").is_none(),
+            "run the tests without IRONRDP_IDD_DEBUG_TRACE_FILE"
+        );
+        let paths = former_default_logs();
+        let before = lengths(&paths);
+
+        super::debug_trace("debug_trace_tests: must not be written");
+
+        assert_eq!(lengths(&paths), before, "a log file was written without the setting");
+    }
+
+    fn test_log(name: &str) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!("ironrdp-idd-trace-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir(&directory).expect("create test directory");
+        directory.join("trace.log")
+    }
+
+    #[test]
+    fn the_setting_names_the_log_file() {
+        // oracle: mutant writing elsewhere than the file the setting names.
+        let path = test_log("named");
+
+        super::debug_trace_to(Some(path.as_os_str()), "first line");
+        let content = std::fs::read_to_string(&path).expect("read trace");
+        std::fs::remove_dir_all(path.parent().expect("test directory")).expect("remove test directory");
+
+        assert!(content.ends_with(" first line\n"), "unexpected trace: {content:?}");
+    }
+
+    #[test]
+    fn an_empty_setting_writes_nothing() {
+        // oracle: mutant treating an empty value as a relative file name.
+        let paths = former_default_logs();
+        let before = lengths(&paths);
+
+        super::debug_trace_to(Some(std::ffi::OsStr::new("")), "must not be written");
+
+        assert_eq!(lengths(&paths), before);
+    }
+
+    #[test]
+    fn the_log_stops_growing_at_the_cap() {
+        // oracle: plan 6 task 12, the log is capped in size.
+        let path = test_log("cap");
+        std::fs::write(
+            &path,
+            vec![b'x'; usize::try_from(super::IDD_DEBUG_TRACE_CAP - 8).expect("cap fits usize")],
+        )
+        .expect("fill trace to just under the cap");
+
+        super::debug_trace_to(Some(path.as_os_str()), "a line longer than the room that is left");
+        let after_one = std::fs::metadata(&path).expect("trace metadata").len();
+        super::debug_trace_to(Some(path.as_os_str()), "another");
+        let after_two = std::fs::metadata(&path).expect("trace metadata").len();
+        std::fs::remove_dir_all(path.parent().expect("test directory")).expect("remove test directory");
+
+        assert_eq!(super::IDD_DEBUG_TRACE_CAP, 4 * 1024 * 1024);
+        assert_eq!(after_one, super::IDD_DEBUG_TRACE_CAP - 8);
+        assert_eq!(after_two, super::IDD_DEBUG_TRACE_CAP - 8);
+    }
+
+    #[test]
+    fn appends_fill_up_to_the_cap_and_no_further() {
+        // oracle: mutant comparing against the cap before adding the new line's length.
+        let path = test_log("fill");
+        let mut written = 0u64;
+        while super::append_capped(&path, b"0123456789", 95).expect("append") {
+            written += 10;
+        }
+        let length = std::fs::metadata(&path).expect("trace metadata").len();
+        std::fs::remove_dir_all(path.parent().expect("test directory")).expect("remove test directory");
+
+        assert_eq!(written, 90);
+        assert_eq!(length, 90);
+    }
+}

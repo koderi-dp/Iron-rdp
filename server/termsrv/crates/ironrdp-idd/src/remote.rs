@@ -592,8 +592,8 @@ pub(crate) fn note_first_frame(
     maybe_log_session_ready(&config, &mut state);
 
     crate::debug_trace(&format!(
-        "SESSION_PROOF_IDD_FIRST_FRAME session_id={session_id} presentation_frame_number={presentation_frame_number} width={width} height={height} path={}",
-        path.display()
+        "SESSION_PROOF_IDD_FIRST_FRAME session_id={session_id} presentation_frame_number={presentation_frame_number} width={width} height={height} file={}",
+        path.file_name().unwrap_or_default().display()
     ));
     tracing::info!(
         session_id,
