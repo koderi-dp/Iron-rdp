@@ -9,7 +9,7 @@ DriverVer=02/24/2026,0.1.0.23
 PnpLockdown=1
 
 [Manufacturer]
-%ManufacturerName%=Standard,NTamd64
+%ManufacturerName%=Standard,NTamd64,NTarm64
 
 [Standard.NTamd64]
 ; Only match our custom hardware ID. Do NOT list RdpIdd_IndirectDisplay here:
@@ -17,6 +17,11 @@ PnpLockdown=1
 ; causes PnP to select our driver instead of the inbox rdpidd.inf.  Our driver
 ; then fails with STATUS_USER_SESSION_DELETED because IddCx rejects START_DEVICE
 ; for sessions that are not fully active during the pre-login SWD creation phase.
+%DeviceDesc%=IronRdpIdd_Device, IronRdpIdd
+
+; The same hardware ID on ARM64. Each architecture's package carries that architecture's
+; IronRdpIdd.dll; the install sections below are shared.
+[Standard.NTarm64]
 %DeviceDesc%=IronRdpIdd_Device, IronRdpIdd
 
 ; DDInstall section: copy DLL and include WDF base requirements.

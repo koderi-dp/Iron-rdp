@@ -57,7 +57,8 @@ fn main() -> BuildResult<()> {
         .ok_or_else(|| "WdfDriverStubUm.lib not found; install the WDK or set IRONRDP_WDF_UMDF_LIB_DIR".to_owned())?;
     let source_stub = wdf_dir.join("WdfDriverStubUm.lib");
     let actual_version = wdf_dir.file_name().and_then(|name| name.to_str());
-    link_wdf_stub(&source_stub, &out_dir, "WDK", actual_version)?;
+    let machine = target_coff_machine()?;
+    link_wdf_stub(&source_stub, &out_dir, "WDK", actual_version, machine)?;
     println!("cargo:rustc-link-lib=WdfDriverStubUm");
 
     // NOTE: This crate targets UMDF (a user-mode driver). Avoid kernel-mode driver
@@ -223,6 +224,18 @@ fn resolve_wdf_umdf_stub_lib_dir(kits_root: &Path, preferred_stub_version: &str)
     candidates.pop()
 }
 
+/// The COFF machine of the objects linked for the target: the WDK's ARM64 stub library also holds
+/// ARM64EC objects, each with its own `WdfBindInfo`.
+fn target_coff_machine() -> BuildResult<u16> {
+    match std::env::var("CARGO_CFG_TARGET_ARCH").ok().as_deref() {
+        Some("x86") => Ok(0x014c),
+        Some("x86_64") => Ok(0x8664),
+        Some("aarch64") => Ok(0xaa64),
+        Some("arm64ec") => Ok(0xa641),
+        other => Err(format!("unsupported target arch for WdfDriverStubUm.lib: {other:?}")),
+    }
+}
+
 struct WdfBindInfoRecord {
     major: u32,
     minor: u32,
@@ -230,7 +243,7 @@ struct WdfBindInfoRecord {
     build_offset: usize,
 }
 
-fn find_wdf_bind_info_record(archive: &[u8]) -> BuildResult<WdfBindInfoRecord> {
+fn find_wdf_bind_info_record(archive: &[u8], machine: u16) -> BuildResult<WdfBindInfoRecord> {
     if !archive.starts_with(b"!<arch>\n") {
         return Err("invalid WDF library archive header".to_owned());
     }
@@ -262,7 +275,7 @@ fn find_wdf_bind_info_record(archive: &[u8]) -> BuildResult<WdfBindInfoRecord> {
         let name_end = header[..16].iter().position(|byte| *byte == b' ').unwrap_or(16);
         let member_name = &header[..name_end];
         if !matches!(member_name, b"/" | b"//" | b"/SYM64/") {
-            records.extend(parse_wdf_bind_info_in_coff_object(member, header_end)?);
+            records.extend(parse_wdf_bind_info_in_coff_object(member, header_end, machine)?);
         }
 
         offset = member_end
@@ -288,10 +301,14 @@ fn find_wdf_bind_info_record(archive: &[u8]) -> BuildResult<WdfBindInfoRecord> {
 fn parse_wdf_bind_info_in_coff_object(
     object: &[u8],
     archive_member_offset: usize,
+    target_machine: u16,
 ) -> BuildResult<Vec<WdfBindInfoRecord>> {
     let Some(machine) = read_u16(object, 0) else {
         return Ok(Vec::new());
     };
+    if machine != target_machine {
+        return Ok(Vec::new());
+    }
     let version_offset = match machine {
         0x014c => 8,
         0x8664 | 0xa641 | 0xaa64 => 16,
@@ -479,6 +496,7 @@ fn prepare_patched_wdf_stub_lib(
     source_stub: &Path,
     out_dir: &Path,
     expected_version: Option<&str>,
+    machine: u16,
 ) -> BuildResult<Option<PathBuf>> {
     let mut patched = std::fs::read(source_stub).map_err(|error| error.to_string())?;
     let build_number = std::env::var("IRONRDP_WDF_STUB_BUILD_NUMBER")
@@ -501,7 +519,7 @@ fn prepare_patched_wdf_stub_lib(
             ))
         })
         .transpose()?;
-    let record = find_wdf_bind_info_record(&patched)?;
+    let record = find_wdf_bind_info_record(&patched, machine)?;
     if expected_version.is_some_and(|version| version != (record.major, record.minor)) {
         return Err(format!(
             "WDF stub version {}.{} does not match the selected version",
@@ -539,8 +557,9 @@ fn link_wdf_stub(
     out_dir: &Path,
     source_label: &str,
     expected_version: Option<&str>,
+    machine: u16,
 ) -> BuildResult<()> {
-    let patched_dir = prepare_patched_wdf_stub_lib(source_stub, out_dir, expected_version)
+    let patched_dir = prepare_patched_wdf_stub_lib(source_stub, out_dir, expected_version, machine)
         .map_err(|error| format!("failed to prepare {source_label} WdfDriverStubUm.lib: {error}"))?;
     if let Some(patched_dir) = patched_dir {
         println!("cargo:rustc-link-search=native={}", patched_dir.display());
@@ -628,7 +647,7 @@ mod tests {
         let source_stub = temp_dir.join("WdfDriverStubUm.lib");
         std::fs::write(&source_stub, archive_with_record(b"Decoy", 0x8664)).expect("write fixture archive");
 
-        let result = prepare_patched_wdf_stub_lib(&source_stub, &temp_dir, Some("2.33"));
+        let result = prepare_patched_wdf_stub_lib(&source_stub, &temp_dir, Some("2.33"), 0x8664);
         std::fs::remove_dir_all(&temp_dir).expect("remove test directory");
 
         assert!(result.is_err(), "the decoy record must not be patched");
@@ -642,7 +661,7 @@ mod tests {
         let original = archive_with_record(b"WdfBindInfo", 0x8664);
         std::fs::write(&source_stub, &original).expect("write fixture archive");
 
-        let patched_dir = prepare_patched_wdf_stub_lib(&source_stub, &temp_dir, Some("2.33"))
+        let patched_dir = prepare_patched_wdf_stub_lib(&source_stub, &temp_dir, Some("2.33"), 0x8664)
             .expect("prepare WDF stub")
             .expect("zero-build WDF stub is patched");
         let patched = std::fs::read(patched_dir.join("WdfDriverStubUm.lib")).expect("read patched archive");
@@ -660,9 +679,24 @@ mod tests {
     // oracle: mutant patch an x86 WdfBindInfo build field using the 64-bit structure layout.
     #[test]
     fn patcher_uses_the_x86_bind_info_layout() {
-        let record = find_wdf_bind_info_record(&archive_with_record(b"WdfBindInfo", 0x014c))
+        let record = find_wdf_bind_info_record(&archive_with_record(b"WdfBindInfo", 0x014c), 0x014c)
             .expect("locate x86 WdfBindInfo symbol");
 
         assert_eq!(record.build_offset, 144);
+    }
+
+    // oracle: WDK 10.0.26100 Lib\wdf\umdf\arm64\2.33\WdfDriverStubUm.lib holds an ARM64 and an
+    // ARM64EC stub.obj, each with its own WdfBindInfo.
+    #[test]
+    fn patcher_selects_the_bind_info_of_the_target_machine() {
+        let native = archive_with_record(b"WdfBindInfo", 0xaa64);
+        let mut archive = native.clone();
+        archive.extend_from_slice(&archive_with_record(b"WdfBindInfo", 0xa641)[8..]);
+
+        let record = find_wdf_bind_info_record(&archive, 0xaa64).expect("locate the ARM64 WdfBindInfo symbol");
+        let ec_record = find_wdf_bind_info_record(&archive, 0xa641).expect("locate the ARM64EC WdfBindInfo symbol");
+
+        assert_eq!(record.build_offset, 152);
+        assert_eq!(ec_record.build_offset, native.len() - 8 + 152);
     }
 }
