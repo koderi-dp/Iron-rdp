@@ -1193,6 +1193,14 @@ pub struct IncomingConnection<S> {
     /// transport, a Unix path, a vsock port), and this lets the embedder find
     /// its record of it again. The server does not look at it.
     pub tag: u64,
+    /// Whether this connection may be offered the UDP side channel
+    /// (multitransport) that [`RdpServerOptions::udp_bind_addr`] configures for the server.
+    /// `true` unless [`Self::without_udp`] was called, so the server-wide setting decides.
+    ///
+    /// When `false`, the server neither advertises multitransport to this connection nor
+    /// sets up a UDP transport for it, for an embedder whose transport already plays that
+    /// part (a connection carried inside QUIC, say).
+    pub offer_udp: bool,
 }
 
 impl<S> IncomingConnection<S> {
@@ -1219,6 +1227,7 @@ impl<S> IncomingConnection<S> {
             peer,
             local_addr: None,
             tag: 0,
+            offer_udp: true,
         }
     }
 
@@ -1235,6 +1244,13 @@ impl<S> IncomingConnection<S> {
         self.tag = tag;
         self
     }
+
+    /// Clears [`Self::offer_udp`]: this connection is not offered the UDP side channel.
+    #[must_use]
+    pub fn without_udp(mut self) -> Self {
+        self.offer_udp = false;
+        self
+    }
 }
 
 /// A connection that negotiated and authenticated while another session was
@@ -1245,6 +1261,8 @@ pub struct AuthenticatedConnection<S> {
     connection: Box<NegotiatedConnection<S>>,
     peer: Option<SocketAddr>,
     tag: u64,
+    /// The [`IncomingConnection::offer_udp`] the source gave the connection.
+    offer_udp: bool,
 }
 
 impl<S> AuthenticatedConnection<S> {
@@ -1482,6 +1500,9 @@ pub struct RdpServer {
     /// Tag of the connection served by [`Self::serve_connection`], set and cleared with
     /// [`Self::connection_peer_addr`]; see [`ConnectionInfo::tag`].
     connection_tag: u64,
+    /// Whether the connection served by [`Self::serve_connection`] may be offered the UDP side channel, set and
+    /// cleared with [`Self::connection_peer_addr`]; see [`IncomingConnection::offer_udp`].
+    connection_offers_udp: bool,
     /// Whether each connection runs auto-detect; see [`Self::enable_autodetect`].
     autodetect_enabled: bool,
     heartbeat: Option<HeartbeatConfig>,
@@ -2821,6 +2842,7 @@ where
         peer,
         local_addr,
         tag,
+        offer_udp,
     } = incoming;
     let size = ctx.display.lock().await.size().await;
     let capabilities = capabilities::capabilities(&ctx.opts, size);
@@ -2830,7 +2852,7 @@ where
         capabilities,
         ctx.creds.clone(),
         ctx.opts.honor_client_desktop_size,
-        ctx.opts.udp_bind_addr,
+        ctx.opts.udp_bind_addr.filter(|_| offer_udp),
         ServerCredentialsHandler {
             validator: ctx.credential_validator.clone(),
             require_authenticated: ctx.requires_authenticated_credentials,
@@ -2863,6 +2885,7 @@ where
                 connection: Box::new(negotiated),
                 peer,
                 tag,
+                offer_udp,
             })
         }
         Ok(None) => {
@@ -3002,6 +3025,7 @@ impl RdpServer {
             close_timeout: CLOSE_TIMEOUT,
             connection_peer_addr: None,
             connection_tag: 0,
+            connection_offers_udp: true,
             autodetect_enabled: false,
             heartbeat: None,
             connection_handler: connection_handler.map(|h| Rc::new(RefCell::new(h))),
@@ -3884,6 +3908,7 @@ impl RdpServer {
         // The stream has no address or tag, and `serve_connection` leaves its connection's set.
         self.connection_peer_addr = None;
         self.connection_tag = 0;
+        self.connection_offers_udp = true;
         // Boxing keeps this future and `run_connection` below `clippy::large_futures`.
         // Callers therefore do not need to store a large future.
         let result = Box::pin(self.run_connection_inner(stream, tls)).await;
@@ -3901,6 +3926,7 @@ impl RdpServer {
     /// Other modes run the captured validator during [`Self::run_connection_session`] finalization.
     pub async fn run_connection_handshake(&mut self, stream: TcpStream) -> ServerResult<PendingSession> {
         self.connection_local_addr = None;
+        self.connection_offers_udp = true;
         let local_addr = stream
             .local_addr()
             .map_err(|error| ServerError::io("get local address", error))?;
@@ -3938,6 +3964,7 @@ impl RdpServer {
         }
         self.connection_peer_addr = None;
         self.connection_tag = 0;
+        self.connection_offers_udp = true;
         self.connection_local_addr = None;
         self.discard_stale_session_events().await;
         Box::pin(self.finalize_negotiated(pending.connection)).await
@@ -3972,7 +3999,7 @@ impl RdpServer {
             capabilities,
             self.creds.clone(),
             self.opts.honor_client_desktop_size,
-            self.opts.udp_bind_addr,
+            self.opts.udp_bind_addr.filter(|_| self.connection_offers_udp),
             ServerCredentialsHandler {
                 validator: self.credential_validator.clone(),
                 require_authenticated: self.connection_binder.is_some(),
@@ -4318,9 +4345,9 @@ impl RdpServer {
     {
         let peer = connection.peer();
         self.connection_peer_addr = peer;
-        self.connection_tag = match &connection {
-            NextConnection::Incoming(incoming) => incoming.tag,
-            NextConnection::Authenticated(winner) => winner.tag,
+        (self.connection_tag, self.connection_offers_udp) = match &connection {
+            NextConnection::Incoming(incoming) => (incoming.tag, incoming.offer_udp),
+            NextConnection::Authenticated(winner) => (winner.tag, winner.offer_udp),
         };
         match &connection {
             NextConnection::Incoming(incoming) => self.connection_local_addr = incoming.local_addr,
@@ -6380,6 +6407,7 @@ impl RdpServer {
         let udp_bind_addr = self
             .opts
             .udp_bind_addr
+            .filter(|_| self.connection_offers_udp)
             .map(|bind| multitransport::sideband_bind_addr(bind, local_addr));
         let tls_config = self
             .opts

@@ -4722,6 +4722,14 @@ async fn client_server_with_display<D, DF, F, Fut, C>(
 /// The server binds that socket to the configured port, so the client has to know the port before the server reports
 /// it.
 fn multitransport_server(gfx: Option<TestGfxFactory>) -> (RdpServer, SocketAddr, UnboundedSender<DisplayUpdate>) {
+    multitransport_server_with(gfx, None)
+}
+
+/// As [`multitransport_server`], with `policy`, if given, for a connection that arrives during a session.
+fn multitransport_server_with(
+    gfx: Option<TestGfxFactory>,
+    policy: Option<server::ConnectionPolicy>,
+) -> (RdpServer, SocketAddr, UnboundedSender<DisplayUpdate>) {
     let udp_port = std::net::UdpSocket::bind("127.0.0.1:0")
         .and_then(|socket| socket.local_addr())
         .expect("pick a free UDP port")
@@ -4734,7 +4742,7 @@ fn multitransport_server(gfx: Option<TestGfxFactory>) -> (RdpServer, SocketAddr,
     let acceptor = identity.make_acceptor().expect("failed to build TLS acceptor");
 
     let (display_tx, display_rx) = mpsc::unbounded_channel();
-    let mut server = RdpServer::builder()
+    let builder = RdpServer::builder()
         .with_addr(([127, 0, 0, 1], 0))
         .with_tls(acceptor)
         .with_input_handler(TestInputHandler)
@@ -4743,8 +4751,12 @@ fn multitransport_server(gfx: Option<TestGfxFactory>) -> (RdpServer, SocketAddr,
             offers_display_control: true,
         })
         .with_gfx_factory(gfx.map(|gfx| -> Box<dyn GfxServerFactory> { Box::new(gfx) }))
-        .with_udp_transport(udp_addr)
-        .build();
+        .with_udp_transport(udp_addr);
+    let builder = match policy {
+        Some(policy) => builder.with_connection_policy(policy),
+        None => builder,
+    };
+    let mut server = builder.build();
     server.set_credentials(Some(server::Credentials {
         username: USERNAME.into(),
         password: PASSWORD.into(),
@@ -9311,6 +9323,116 @@ async fn the_tag_of_the_connection_that_logged_on_is_reported() {
         );
 
         drop(second);
+        server_task.abort();
+    }))
+    .await;
+}
+
+/// A [`ListenerSource`] whose connections with the tags in `without_udp` are marked
+/// [`server::IncomingConnection::without_udp`].
+struct NoUdpForSource {
+    source: ListenerSource,
+    without_udp: &'static [u64],
+}
+
+#[async_trait::async_trait]
+impl server::ConnectionSource for NoUdpForSource {
+    type Stream = TcpStream;
+
+    async fn accept(&mut self) -> std::io::Result<Option<server::IncomingConnection<TcpStream>>> {
+        let incoming = self.source.accept().await?;
+        Ok(incoming.map(|incoming| {
+            if self.without_udp.contains(&incoming.tag) {
+                incoming.without_udp()
+            } else {
+                incoming
+            }
+        }))
+    }
+}
+
+/// Connects a client that asks for UDP to `server_addr` and finalizes the connection, declining the UDP side channel
+/// if the server offers one.
+///
+/// Returns the connected stream and whether the server sent an Initiate Multitransport Request.
+async fn connect_asking_for_udp(server_addr: SocketAddr) -> (Framed<TokioStream<TlsStream<TcpStream>>>, bool) {
+    let (upgraded, connector, mut framed, server_public_key) =
+        connect_to_finalize(server_addr, udp_client_config(), None).await;
+    let mut offered = false;
+    ironrdp_async::connect_finalize_with_multitransport(
+        upgraded,
+        connector,
+        &mut framed,
+        &mut ironrdp_tokio::reqwest::ReqwestNetworkClient::new(),
+        "localhost".into(),
+        server_public_key,
+        None,
+        async |_request, _soft_sync| {
+            offered = true;
+            Ok(connector::MultitransportResult::Failure(
+                pdu::rdp::multitransport::MultitransportResponsePdu::E_ABORT,
+            ))
+        },
+    )
+    .await
+    .and_then(connector::ConnectionOutcome::into_connected)
+    .expect("finalize the connection");
+    (framed, offered)
+}
+
+/// A connection its source marks `without_udp` is not offered the UDP side channel, while the next connection to the
+/// same server is.
+#[tokio::test]
+async fn a_connection_marked_without_udp_is_not_offered_the_udp_side_channel() {
+    let (mut server, _udp_addr, _display_tx) = multitransport_server(None);
+    let (source, server_addr) = listener_source(true).await;
+    let mut source = NoUdpForSource {
+        source,
+        without_udp: &[1],
+    };
+
+    let local = tokio::task::LocalSet::new();
+    Box::pin(local.run_until(async move {
+        let server_task = tokio::task::spawn_local(async move {
+            let _ = server.serve(&mut source).await;
+        });
+
+        let (first, first_offered) = connect_asking_for_udp(server_addr).await;
+        assert!(!first_offered, "the marked connection was offered UDP");
+        drop(first);
+        let (second, second_offered) = connect_asking_for_udp(server_addr).await;
+        assert!(second_offered, "the unmarked connection was not offered UDP");
+
+        drop(second);
+        server_task.abort();
+    }))
+    .await;
+}
+
+/// A marked connection that takes a session over under `Preempt` is not offered the UDP side channel either, though
+/// the connection it replaced was.
+#[tokio::test]
+async fn a_marked_connection_that_takes_over_is_not_offered_the_udp_side_channel() {
+    let (mut server, _udp_addr, _display_tx) =
+        multitransport_server_with(None, Some(server::ConnectionPolicy::Preempt));
+    let (source, server_addr) = listener_source(true).await;
+    let mut source = NoUdpForSource {
+        source,
+        without_udp: &[2],
+    };
+
+    let local = tokio::task::LocalSet::new();
+    Box::pin(local.run_until(async move {
+        let server_task = tokio::task::spawn_local(async move {
+            let _ = server.serve(&mut source).await;
+        });
+
+        let (first, first_offered) = connect_asking_for_udp(server_addr).await;
+        assert!(first_offered, "the unmarked connection was not offered UDP");
+        let (second, second_offered) = connect_asking_for_udp(server_addr).await;
+        assert!(!second_offered, "the marked connection that took over was offered UDP");
+
+        drop((first, second));
         server_task.abort();
     }))
     .await;
